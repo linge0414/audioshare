@@ -15,6 +15,15 @@ button:focus-visible, select:focus-visible, input:focus-visible {
   outline: 2px solid #38bdf8;
   outline-offset: 2px;
 }
+
+.dashboard {
+  scrollbar-width: thin;
+  scrollbar-color: #334155 transparent;
+  scrollbar-gutter: stable;
+}
+.dashboard > * { flex-shrink: 0; }
+.dashboard select { cursor: pointer; }
+.dashboard select:disabled { cursor: default; opacity: .8; }
 @media (min-width: 540px) {
-  #root > div { padding: 24px; gap: 16px; max-width: 760px; margin: auto; }
+  .dashboard { padding-inline: max(20px, (100% - 720px) / 2); }
 }

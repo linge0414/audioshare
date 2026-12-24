@@ -210,7 +210,7 @@ function WaveformCanvas({
   return (
     <canvas
       ref={canvasRef}
-      className={compact ? "w-24 h-6 shrink-0" : "w-full h-9"}
+      className={compact ? "w-24 h-6 shrink-0" : "w-full h-7"}
     />
   );
 }
@@ -317,7 +317,7 @@ export default function App() {
       setCheckingUpdate(true);
       if (manual) setUpdateStatus("正在检查更新...");
       const endpoint = updateUrl.trim() || DEFAULT_UPDATE_URL;
-      const currentVer = status?.version || "0.8.2";
+      const currentVer = status?.version || "0.8.3";
       try {
         const resp = await fetch(endpoint, {
           headers: { Accept: "application/vnd.github+json" },
@@ -693,7 +693,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-gradient-to-b from-slate-950 via-[#090f1d] to-slate-950 text-slate-100 flex flex-col border border-slate-800/80">
+    <div className="h-screen overflow-hidden bg-gradient-to-b from-slate-950 via-[#090f1d] to-slate-950 text-slate-100 flex flex-col border border-slate-800/80">
       {/* Custom Title Bar */}
       <div
         data-tauri-drag-region
@@ -755,9 +755,9 @@ export default function App() {
       </div>
 
       {/* Main Content */}
-      <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-3">
+      <div className="dashboard min-h-0 flex-1 overflow-y-auto p-3 flex flex-col gap-2.5">
         {/* Control Hero Bar + Real-time Waveform */}
-        <div className="rounded-2xl bg-gradient-to-br from-slate-900 to-slate-900/70 border border-slate-800 p-3.5 flex flex-col gap-3 shadow-lg shadow-black/20">
+        <div className="rounded-2xl bg-gradient-to-br from-sky-950/80 to-slate-900 border border-sky-900/70 p-3 flex flex-col gap-2 shadow-lg shadow-black/20">
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
               <div className="flex items-center gap-2">
@@ -815,13 +815,11 @@ export default function App() {
             </div>
           </div>
 
-          <div className="rounded-xl bg-slate-950/70 border border-slate-800/80 px-3 py-1.5">
-            <WaveformCanvas
-              bars={waveform}
-              active={isRunning}
-              muted={status?.muted ?? false}
-            />
-          </div>
+          {isRunning && totalClients > 0 && (
+            <div className="rounded-lg bg-slate-950/50 px-2 py-1">
+              <WaveformCanvas bars={waveform} active={isRunning} muted={status?.muted ?? false} />
+            </div>
+          )}
         </div>
 
         {/* Auto-Update Banner */}
@@ -943,16 +941,16 @@ export default function App() {
           >
             <span className="flex items-center gap-2 text-slate-200 font-medium min-w-0">
               <QrCode className="w-4 h-4 text-sky-400 shrink-0" />
-              <span className="truncate">扫码配对 · {activeIp}:{port}</span>
+              <span className="truncate">{lang === "zh" ? "扫码配对" : "Pair via QR"}{!qrExpanded && ` · ${activeIp}:${port}`}</span>
             </span>
             <span className="flex items-center gap-1.5 text-[11px] text-slate-400 shrink-0">
-              {qrExpanded ? "收起" : "展开"}
+              {lang === "zh" ? (qrExpanded ? "收起" : "展开") : (qrExpanded ? "Hide" : "Show")}
               {qrExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
             </span>
           </button>
 
           {qrExpanded && (
-            <div className="px-3.5 pb-3.5 pt-1 flex gap-3.5 items-center border-t border-slate-800/70">
+            <div className="px-3 pb-3 flex gap-3 items-center">
               <div className="bg-white p-2 rounded-xl shrink-0 shadow-inner">
                 <QRCodeSVG value={pairUri} size={112} level="M" />
               </div>
@@ -1063,7 +1061,7 @@ export default function App() {
         )}
 
         {/* Audio Source Section */}
-        <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3.5 flex flex-col gap-2.5">
+        <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3 flex flex-col gap-2">
           <div className="flex items-center justify-between">
             <div className="flex gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800">
               <button
@@ -1135,11 +1133,80 @@ export default function App() {
           )}
         </div>
 
+        {/* Reverse Microphone Card (Phone -> PC) */}
+        <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3 flex flex-col gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              {micStatus.running ? (
+                micStatus.muted ? (
+                  <MicOff className="w-4 h-4 text-amber-400 shrink-0" />
+                ) : (
+                  <Mic className="w-4 h-4 text-emerald-400 shrink-0" />
+                )
+              ) : (
+                <Mic className="w-4 h-4 text-slate-400 shrink-0" />
+              )}
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-slate-200 truncate">
+                  {t.reverseMic}
+                </div>
+                <div className="text-[11px] text-slate-400 break-words">
+                  {micStatus.running
+                    ? micStatus.active
+                      ? micStatus.muted
+                        ? t.micMuted
+                        : t.micActive(micStatus.senderAddr, micStatus.packetsReceived)
+                      : t.micListening(micStatus.port)
+                    : t.micOutputDev}
+                </div>
+              </div>
+            </div>
+
+            <button
+              onClick={handleToggleMic}
+              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium shrink-0 transition cursor-pointer ${
+                micStatus.running
+                  ? "bg-rose-500/20 border border-rose-500/50 text-rose-200 hover:bg-rose-500/30"
+                  : "bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 border border-sky-500/40"
+              }`}
+            >
+              {micStatus.running ? t.micStop : t.micStart}
+            </button>
+          </div>
+
+          <select
+            disabled={micStatus.running}
+            value={micDevice === null ? "" : String(micDevice)}
+            onChange={(e) => {
+              const v = e.target.value === "" ? null : Number(e.target.value);
+              setMicDevice(v);
+              localStorage.setItem("as_mic_device", v === null ? "" : String(v));
+            }}
+            className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-100 disabled:opacity-50"
+          >
+            <option value="">{t.micDefaultOut}</option>
+            {devices.map((d) => (
+              <option key={d.index} value={d.index}>
+                {d.name}
+              </option>
+            ))}
+          </select>
+
+          {micStatus.running && (
+            <div className="h-1.5 w-full rounded-full bg-slate-950 overflow-hidden">
+              <div
+                className="h-full bg-gradient-to-r from-emerald-500 to-cyan-400 transition-all duration-100"
+                style={{ width: `${micStatus.muted ? 0 : micStatus.level}%` }}
+              />
+            </div>
+          )}
+        </div>
+
         {/* Quality Preset & Local Options */}
-        <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3.5 flex flex-col gap-2.5">
+        <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3 flex flex-col gap-2">
           <div className="flex items-center justify-between text-xs">
             <span className="text-slate-300 font-medium">
-              Opus 默认音质预设{isRunning ? "（可热切换）" : ""}
+              {lang === "zh" ? "Opus 音质" : "Opus quality"}
             </span>
             <label className="flex items-center gap-1.5 text-slate-400 cursor-pointer">
               <input
@@ -1149,7 +1216,7 @@ export default function App() {
                 onChange={(e) => setEnableAdb(e.target.checked)}
                 className="accent-blue-500"
               />
-              自动 USB 隧道
+              {lang === "zh" ? "自动 USB 隧道" : "Auto USB tunnel"}
             </label>
           </div>
           <div className="grid grid-cols-3 gap-2">
@@ -1194,75 +1261,6 @@ export default function App() {
             />
             打开软件自动推流
           </label>
-        </div>
-
-        {/* Reverse Microphone Card (Phone -> PC) */}
-        <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3.5 flex flex-col gap-2">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              {micStatus.running ? (
-                micStatus.muted ? (
-                  <MicOff className="w-4 h-4 text-amber-400 shrink-0" />
-                ) : (
-                  <Mic className="w-4 h-4 text-emerald-400 shrink-0" />
-                )
-              ) : (
-                <Mic className="w-4 h-4 text-slate-400 shrink-0" />
-              )}
-              <div className="min-w-0">
-                <div className="text-xs font-medium text-slate-200 truncate">
-                  {t.reverseMic}
-                </div>
-                <div className="text-[10px] text-slate-400 truncate">
-                  {micStatus.running
-                    ? micStatus.active
-                      ? micStatus.muted
-                        ? t.micMuted
-                        : t.micActive(micStatus.senderAddr, micStatus.packetsReceived)
-                      : t.micListening(micStatus.port)
-                    : t.micOutputDev}
-                </div>
-              </div>
-            </div>
-
-            <button
-              onClick={handleToggleMic}
-              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium shrink-0 transition cursor-pointer ${
-                micStatus.running
-                  ? "bg-rose-500/20 border border-rose-500/50 text-rose-200 hover:bg-rose-500/30"
-                  : "bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
-              }`}
-            >
-              {micStatus.running ? t.micStop : t.micStart}
-            </button>
-          </div>
-
-          <select
-            disabled={micStatus.running}
-            value={micDevice === null ? "" : String(micDevice)}
-            onChange={(e) => {
-              const v = e.target.value === "" ? null : Number(e.target.value);
-              setMicDevice(v);
-              localStorage.setItem("as_mic_device", v === null ? "" : String(v));
-            }}
-            className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-100 disabled:opacity-50"
-          >
-            <option value="">{t.micDefaultOut}</option>
-            {devices.map((d) => (
-              <option key={d.index} value={d.index}>
-                {d.name}
-              </option>
-            ))}
-          </select>
-
-          {micStatus.running && (
-            <div className="h-1.5 w-full rounded-full bg-slate-950 overflow-hidden">
-              <div
-                className="h-full bg-gradient-to-r from-emerald-500 to-cyan-400 transition-all duration-100"
-                style={{ width: `${micStatus.muted ? 0 : micStatus.level}%` }}
-              />
-            </div>
-          )}
         </div>
 
         {/* Public Relay Collapsible Section */}

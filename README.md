@@ -2,7 +2,7 @@
 
 **把 Windows 电脑的声音，低延迟、端到端加密地传到 Android 手机收听。**
 
-[![Version](https://img.shields.io/badge/version-v0.8.2-2563eb)](https://github.com/linge0414/audioshare/releases)
+[![Version](https://img.shields.io/badge/version-v0.8.3-2563eb)](https://github.com/linge0414/audioshare/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Android%208%2B-06b6d4)](#快速开始)
 

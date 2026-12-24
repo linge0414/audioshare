@@ -884,58 +884,24 @@ private fun AudioShareHomeScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                BoxWithConstraints(Modifier.fillMaxWidth()) {
-                    val stacked = maxWidth.value < 312f * LocalDensity.current.fontScale
-                    @Composable fun Brand() {
-                        Text("AudioShare", style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.Bold, maxLines = 1)
-                    }
-                    @Composable fun Actions() {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            OutlinedButton(
-                                onClick = { triggerLanDiscovery() },
-                                enabled = !stats.running,
-                            ) {
-                                Text(strings.discover)
-                            }
-                            FilledTonalButton(
-                                onClick = {
-                                    val opts = ScanOptions().apply {
-                                        setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                                        setPrompt("请对准 PC 端 AudioShare 二维码")
-                                        setBeepEnabled(false)
-                                        setOrientationLocked(true)
-                                    }
-                                    qrLauncher.launch(opts)
-                                },
-                                enabled = !stats.running,
-                            ) {
-                                Text(strings.scan)
-                            }
-                            OutlinedButton(onClick = { showSettings = true }) {
-                                Text(strings.settings)
-                            }
-                        }
-                    }
-                    if (stacked) {
-                        Column { Brand(); Actions() }
-                    } else {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween) {
-                            Brand()
-                            Actions()
-                        }
-                    }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "AudioShare", style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = { showSettings = true }) { Text(strings.settings) }
                 }
                 Text(
                     text = buildString {
                         append(
-                            if (stats.hostName.isNotBlank()) {
-                                "已连接 · ${stats.hostName}"
+                            if (stats.hostName.isNotBlank() && (stats.connected || stats.running)) {
+                                val state = if (stats.connected) strings.connectedPc else strings.statusConnecting
+                                "$state · ${stats.hostName}"
                             } else if (roomId.isNotBlank()) {
                                 "已配对房间 · $roomId"
                             } else if (lanHost.isNotBlank()) {
@@ -957,18 +923,41 @@ private fun AudioShareHomeScreen(
                 )
             }
 
+            if (!stats.running) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = { triggerLanDiscovery() },
+                        modifier = Modifier.weight(1f)
+                    ) { Text(strings.discover) }
+                    FilledTonalButton(
+                        onClick = {
+                            val opts = ScanOptions().apply {
+                                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                setPrompt("请对准 PC 端 AudioShare 二维码")
+                                setBeepEnabled(false)
+                                setOrientationLocked(true)
+                            }
+                            qrLauncher.launch(opts)
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) { Text(strings.scan) }
+                }
+            }
+
             // Streamlined Tab Switch: 首页 / 统计
             TabRow(
                 selectedTabIndex = activeTab,
                 containerColor = MaterialTheme.colorScheme.surface,
-                modifier = Modifier.clip(RoundedCornerShape(14.dp)),
+                divider = {},
             ) {
                 Tab(
+                    unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     selected = activeTab == 0,
                     onClick = { activeTab = 0 },
                     text = { Text(strings.tabHome, fontWeight = if (activeTab == 0) FontWeight.SemiBold else FontWeight.Normal) }
                 )
                 Tab(
+                    unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     selected = activeTab == 1,
                     onClick = { activeTab = 1 },
                     text = { Text(strings.tabStats, fontWeight = if (activeTab == 1) FontWeight.SemiBold else FontWeight.Normal) }
@@ -1052,7 +1041,7 @@ private fun AudioShareHomeScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(22.dp),
+                        .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
                     Row(
@@ -1122,19 +1111,22 @@ private fun AudioShareHomeScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
 
-                    // Live 20-band Audio Spectrum Visualizer
-                    AudioSpectrumCanvas(
-                        levels = spectrum,
-                        active = stats.connected && !stats.pausedByFocus && !stats.muted,
-                        primaryColor = accentPreset.primary,
-                        secondaryColor = accentPreset.secondary,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(38.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.45f))
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                    )
+                    if (stats.connected) {
+                        AudioSpectrumCanvas(
+                            levels = spectrum,
+                            active = stats.connected && !stats.pausedByFocus && !stats.muted,
+                            primaryColor = accentPreset.primary,
+                            secondaryColor = accentPreset.secondary,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(38.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.45f))
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                        )
+                    } else if (stats.running) {
+                        androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
 
                     if (stats.pausedByFocus && stats.running) {
                         Row(
@@ -1164,7 +1156,7 @@ private fun AudioShareHomeScreen(
                                 if (stats.running) {
                                     onDisconnect()
                                 } else if (!isPaired) {
-                                    Toast.makeText(ctx, "请先点击右上角「扫码」配对 PC", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(ctx, "请先点击「扫码」配对 PC", Toast.LENGTH_SHORT).show()
                                 } else {
                                     onConnect(buildConfig(selectedScene), selectedScene.id)
                                 }
@@ -1173,17 +1165,21 @@ private fun AudioShareHomeScreen(
                                 .fillMaxWidth()
                                 .height(52.dp),
                             shape = RoundedCornerShape(16.dp),
-                            colors = if (stats.running) {
+                            colors = if (stats.connected) {
                                 ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.error,
-                                    contentColor = MaterialTheme.colorScheme.onError,
+                                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
                                 )
                             } else {
                                 ButtonDefaults.buttonColors()
                             }
                         ) {
                             Text(
-                                text = if (stats.running) strings.stopListening else strings.startListening,
+                                text = when {
+                                    stats.connected -> strings.stopListening
+                                    stats.running -> strings.cancelConnection
+                                    else -> strings.startListening
+                                },
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -1213,31 +1209,36 @@ private fun AudioShareHomeScreen(
                     }
                 }
 
-                val rows = allScenes.chunked(2)
-                rows.forEach { rowItems ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        rowItems.forEach { scene ->
-                            SceneCard(
-                                scene = scene,
-                                selected = selectedSceneId == scene.id,
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    if (selectedSceneId == scene.id) return@SceneCard
-                                    selectedSceneId = scene.id
-                                    onSaveConfig(lanHost, portText, relayUrl, roomId, relayKey, scene.id)
-                                    if (stats.running) {
-                                        onConnect(buildConfig(scene), scene.id)
-                                        Toast.makeText(ctx, "已切换至「${scene.title}」", Toast.LENGTH_SHORT).show()
-                                    }
-                                },
-                                onLongClick = { sceneActionTarget = scene }
-                            )
-                        }
-                        if (rowItems.size == 1) {
-                            Spacer(modifier = Modifier.weight(1f))
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val columns = if (maxWidth.value < 300 * LocalDensity.current.fontScale) 1 else 2
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        val rows = allScenes.chunked(columns)
+                        rows.forEach { rowItems ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                rowItems.forEach { scene ->
+                                    SceneCard(
+                                        scene = scene,
+                                        selected = selectedSceneId == scene.id,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            if (selectedSceneId == scene.id) return@SceneCard
+                                            selectedSceneId = scene.id
+                                            onSaveConfig(lanHost, portText, relayUrl, roomId, relayKey, scene.id)
+                                            if (stats.running) {
+                                                onConnect(buildConfig(scene), scene.id)
+                                                Toast.makeText(ctx, "已切换至「${scene.title}」", Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                        onLongClick = { sceneActionTarget = scene }
+                                    )
+                                }
+                                if (rowItems.size < columns) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
                         }
                     }
                 }
@@ -2388,31 +2389,33 @@ private fun SceneCard(
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = if (selected) {
-                    MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
-                } else {
-                    MaterialTheme.colorScheme.surfaceVariant
-                },
-                modifier = Modifier.size(34.dp),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        painter = painterResource(sceneIconRes(scene.badge)),
-                        contentDescription = scene.title,
-                        tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(19.dp),
-                    )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (selected) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    },
+                    modifier = Modifier.size(30.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            painter = painterResource(sceneIconRes(scene.badge)),
+                            contentDescription = null,
+                            tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
                 }
+                Text(
+                    text = scene.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
-            Text(
-                text = scene.title,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
             Text(
                 text = scene.subtitle(),
                 style = MaterialTheme.typography.labelSmall,
