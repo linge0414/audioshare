@@ -2,7 +2,7 @@
 
 将 Windows PC 的系统音频（全局或指定单个应用）**低延迟、端到端加密**地无线传输到 Android 手机收听，专为办公室电脑无蓝牙、无音响或内网隔离环境设计。
 
-当前统一版本：**`v0.4.0`**
+当前统一版本：**`v0.4.1`**
 
 ---
 
@@ -59,7 +59,7 @@ pnpm install
 pnpm tauri build
 ```
 
-产物位于 `target/release/bundle/nsis/AudioShare_0.4.0_x64-setup.exe` 与 `target/release/audioshare-pc-tauri.exe`。
+产物位于 `target/release/bundle/nsis/AudioShare_0.4.1_x64-setup.exe` 与 `target/release/audioshare-pc-tauri.exe`。
 
 ### 4. 构建 Android 端
 
@@ -89,7 +89,7 @@ AUDIOSHARE_ACCESS_KEY="your-secret-key" ./audioshare-relay-server --bind 0.0.0.0
 
 ```text
 audioshare/
-├── Cargo.toml                  # Rust Workspace 配置（统一版本 0.4.0）
+├── Cargo.toml                  # Rust Workspace 配置（统一版本 0.4.1）
 ├── docs/
 │   └── ARCHITECTURE.md         # 架构与协议设计文档
 ├── crates/

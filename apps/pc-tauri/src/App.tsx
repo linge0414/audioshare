@@ -7,6 +7,7 @@ import {
   Activity,
   AlertTriangle,
   AppWindow,
+  ArrowDownCircle,
   ChevronDown,
   ChevronUp,
   Globe,
@@ -96,6 +97,36 @@ const PRESETS = [
   { id: "balanced", label: "均衡", desc: "20ms · 128k" },
   { id: "relay_saver", label: "省流", desc: "20ms · 64k" },
 ] as const;
+
+const DEFAULT_UPDATE_URL =
+  "https://api.github.com/repos/linge0414/audioshare/releases/latest";
+
+interface UpdateInfo {
+  latestVersion: string;
+  name: string;
+  notes: string;
+  htmlUrl: string;
+  downloadUrl: string | null;
+}
+
+function compareSemver(a: string, b: string): number {
+  const parse = (s: string) =>
+    s
+      .trim()
+      .replace(/^v/i, "")
+      .split("-")[0]
+      .split(".")
+      .map((n) => parseInt(n, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const va = pa[i] ?? 0;
+    const vb = pb[i] ?? 0;
+    if (va !== vb) return va > vb ? 1 : -1;
+  }
+  return 0;
+}
 
 function randomRoomCode(): string {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -210,6 +241,14 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const [updateUrl, setUpdateUrl] = useState<string>(
+    () => localStorage.getItem("as_update_url") || ""
+  );
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<string | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const autoCheckedUpdateRef = useRef(false);
+
   const refreshAudioMeta = useCallback(async () => {
     try {
       const [h, devs, activeApps, st] = await Promise.all([
@@ -237,6 +276,85 @@ export default function App() {
     refreshAudioMeta();
     invoke<boolean>("get_autostart").then(setAutoBoot).catch(() => {});
   }, [refreshAudioMeta]);
+
+  const checkForUpdates = useCallback(
+    async (manual: boolean) => {
+      if (checkingUpdate) return;
+      setCheckingUpdate(true);
+      if (manual) setUpdateStatus("正在检查更新...");
+      const endpoint = updateUrl.trim() || DEFAULT_UPDATE_URL;
+      const currentVer = status?.version || "0.4.1";
+      try {
+        const resp = await fetch(endpoint, {
+          headers: { Accept: "application/vnd.github+json" },
+        });
+        if (resp.status === 404) {
+          if (manual) {
+            setUpdateStatus(
+              "未找到 Release (404)：若仓库为私有请转为公开或配置自定义更新地址"
+            );
+          }
+          return;
+        }
+        if (!resp.ok) {
+          if (manual) setUpdateStatus(`检查失败 (HTTP ${resp.status})`);
+          return;
+        }
+        const data = await resp.json();
+        const rawTag = String(data.tag_name || data.version || "").trim();
+        if (!rawTag) {
+          if (manual) setUpdateStatus("更新响应缺少版本号");
+          return;
+        }
+        const latest = rawTag.replace(/^v/i, "");
+        if (compareSemver(latest, currentVer) <= 0) {
+          setUpdateInfo(null);
+          if (manual) setUpdateStatus(`已是最新版本 v${currentVer}`);
+          return;
+        }
+        const ignored = localStorage.getItem("as_ignored_update_ver");
+        if (!manual && ignored === latest) return;
+
+        let downloadUrl: string | null = data.setup_url || null;
+        if (Array.isArray(data.assets)) {
+          const setupAsset = data.assets.find((a: { name?: string }) =>
+            /setup\.exe$/i.test(a?.name || "")
+          );
+          const exeAsset = data.assets.find((a: { name?: string }) =>
+            /\.exe$/i.test(a?.name || "")
+          );
+          const picked = setupAsset || exeAsset;
+          if (picked?.browser_download_url) {
+            downloadUrl = String(picked.browser_download_url);
+          }
+        }
+        setUpdateInfo({
+          latestVersion: latest,
+          name: String(data.name || `v${latest}`),
+          notes: String(data.body || data.notes || "").trim(),
+          htmlUrl: String(
+            data.html_url || "https://github.com/linge0414/audioshare/releases"
+          ),
+          downloadUrl,
+        });
+        if (manual) setUpdateStatus(`发现新版本 v${latest}`);
+      } catch (e) {
+        if (manual) setUpdateStatus(`检查更新失败: ${String(e)}`);
+      } finally {
+        setCheckingUpdate(false);
+      }
+    },
+    [checkingUpdate, status?.version, updateUrl]
+  );
+
+  useEffect(() => {
+    if (autoCheckedUpdateRef.current) return;
+    autoCheckedUpdateRef.current = true;
+    const t = setTimeout(() => {
+      checkForUpdates(false);
+    }, 2200);
+    return () => clearTimeout(t);
+  }, [checkForUpdates]);
 
   const startWithCurrentConfig = useCallback(async () => {
     localStorage.setItem("as_source_mode", sourceMode);
@@ -597,6 +715,43 @@ export default function App() {
           </div>
         </div>
 
+        {/* Auto-Update Banner */}
+        {updateInfo && (
+          <div className="rounded-xl bg-sky-500/15 border border-sky-500/40 px-3 py-2.5 text-xs text-sky-100 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <ArrowDownCircle className="w-4 h-4 text-sky-400 shrink-0" />
+              <div className="min-w-0">
+                <div className="font-medium truncate">
+                  发现新版本 v{updateInfo.latestVersion}
+                </div>
+                {updateInfo.notes && (
+                  <div className="text-[10px] text-sky-200/80 truncate">
+                    {updateInfo.notes.split("\n")[0]}
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                onClick={() => openUrl(updateInfo.downloadUrl || updateInfo.htmlUrl)}
+                className="px-2.5 py-1 rounded-lg bg-sky-500 text-slate-950 font-medium hover:bg-sky-400 transition cursor-pointer"
+              >
+                下载
+              </button>
+              <button
+                onClick={() => {
+                  localStorage.setItem("as_ignored_update_ver", updateInfo.latestVersion);
+                  setUpdateInfo(null);
+                }}
+                className="p-1 rounded-lg text-sky-300/80 hover:bg-sky-500/20 cursor-pointer"
+                title="忽略此版本"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Missing Audio Device Guidance */}
         {health && !health.hasOutputDevice && (
           <div className="rounded-xl bg-amber-500/15 border border-amber-500/40 p-3 text-xs text-amber-200 flex flex-col gap-2">
@@ -948,13 +1103,46 @@ export default function App() {
                   />
                 </div>
               </div>
+
+              <div>
+                <label className="text-[10px] text-slate-400 block mb-1">自定义更新检查地址（选填，留空走 GitHub Release）</label>
+                <div className="flex gap-1.5">
+                  <input
+                    value={updateUrl}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setUpdateUrl(v);
+                      localStorage.setItem("as_update_url", v.trim());
+                    }}
+                    placeholder={DEFAULT_UPDATE_URL}
+                    className="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                  />
+                  <button
+                    onClick={() => checkForUpdates(true)}
+                    disabled={checkingUpdate}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    {checkingUpdate ? "检查中" : "检查更新"}
+                  </button>
+                </div>
+                {updateStatus && (
+                  <p className="text-[10px] text-slate-400 mt-1">{updateStatus}</p>
+                )}
+              </div>
             </div>
           )}
         </div>
 
-        <p className="text-center text-[10px] text-slate-500 mt-auto pt-1">
-          AudioShare v{versionLabel} · Ctrl+Alt+M 静音 · Ctrl+Alt+S 推流 · 右键托盘快速切换音源
-        </p>
+        <div className="flex items-center justify-center gap-2 text-[10px] text-slate-500 mt-auto pt-1">
+          <span>AudioShare v{versionLabel} · Ctrl+Alt+M 静音 · Ctrl+Alt+S 推流</span>
+          <button
+            onClick={() => checkForUpdates(true)}
+            disabled={checkingUpdate}
+            className="text-sky-400/90 hover:text-sky-300 underline cursor-pointer disabled:opacity-50"
+          >
+            检查更新
+          </button>
+        </div>
       </div>
     </div>
   );

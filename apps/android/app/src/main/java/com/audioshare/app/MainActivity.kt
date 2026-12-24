@@ -86,7 +86,14 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import com.audioshare.app.update.DEFAULT_UPDATE_URL
+import com.audioshare.app.update.UpdateCheckResult
+import com.audioshare.app.update.UpdateChecker
+import com.audioshare.app.update.UpdateInfo
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -447,6 +454,8 @@ class MainActivity : ComponentActivity() {
         val savedRelayUrl = prefs.getString("relay_url", "") ?: ""
         val savedRoomId = prefs.getString("room_id", "") ?: ""
         val savedRelayKey = prefs.getString("relay_key", "") ?: ""
+        val savedUpdateUrl = prefs.getString("update_url", "") ?: ""
+        val savedIgnoredUpdate = prefs.getString("ignored_update_ver", "") ?: ""
         val savedAllowMix = prefs.getBoolean("allow_mix_audio", false)
         val savedThemeMode = runCatching {
             ThemeMode.valueOf(prefs.getString("theme_mode", ThemeMode.SYSTEM.name) ?: ThemeMode.SYSTEM.name)
@@ -500,7 +509,15 @@ class MainActivity : ComponentActivity() {
                         initialRelayUrl = savedRelayUrl,
                         initialRoomId = savedRoomId,
                         initialRelayKey = savedRelayKey,
+                        initialUpdateUrl = savedUpdateUrl,
+                        initialIgnoredUpdate = savedIgnoredUpdate,
                         initialAllowMix = savedAllowMix,
+                        onSaveUpdateUrl = { url ->
+                            prefs.edit().putString("update_url", url).apply()
+                        },
+                        onIgnoreUpdate = { ver ->
+                            prefs.edit().putString("ignored_update_ver", ver).apply()
+                        },
                         initialPairedPcs = savedPairedPcs,
                         initialScenes = savedScenes,
                         initialSceneId = savedSceneId,
@@ -596,7 +613,11 @@ private fun AudioShareHomeScreen(
     initialRelayUrl: String,
     initialRoomId: String,
     initialRelayKey: String,
+    initialUpdateUrl: String,
+    initialIgnoredUpdate: String,
     initialAllowMix: Boolean,
+    onSaveUpdateUrl: (String) -> Unit,
+    onIgnoreUpdate: (String) -> Unit,
     initialPairedPcs: List<PairedPcProfile>,
     initialScenes: List<SceneItem>,
     initialSceneId: String?,
@@ -638,6 +659,11 @@ private fun AudioShareHomeScreen(
     var relayUrl by remember { mutableStateOf(initialRelayUrl) }
     var roomId by remember { mutableStateOf(initialRoomId) }
     var relayKey by remember { mutableStateOf(initialRelayKey) }
+    var updateUrl by remember { mutableStateOf(initialUpdateUrl) }
+    var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
+    var updateStatus by remember { mutableStateOf<String?>(null) }
+    var checkingUpdate by remember { mutableStateOf(false) }
+    val coroutineScope = rememberCoroutineScope()
     var allowMixAudio by remember { mutableStateOf(initialAllowMix) }
     var pairedPcs by remember { mutableStateOf(initialPairedPcs) }
     var showPcSwitcher by remember { mutableStateOf(false) }
@@ -690,6 +716,35 @@ private fun AudioShareHomeScreen(
         if (stats.connected && stats.hostName.isNotBlank()) {
             recordCurrentPc(stats.hostName)
         }
+    }
+
+    fun triggerUpdateCheck(manual: Boolean) {
+        if (checkingUpdate) return
+        checkingUpdate = true
+        if (manual) updateStatus = "正在检查更新..."
+        coroutineScope.launch {
+            when (val res = UpdateChecker.check(appVersion, updateUrl)) {
+                is UpdateCheckResult.Available -> {
+                    if (manual || res.info.latestVersion != initialIgnoredUpdate) {
+                        updateInfo = res.info
+                    }
+                    if (manual) updateStatus = "发现新版本 v${res.info.latestVersion}"
+                }
+                is UpdateCheckResult.UpToDate -> {
+                    updateInfo = null
+                    if (manual) updateStatus = "已是最新版本 v${res.currentVersion}"
+                }
+                is UpdateCheckResult.Error -> {
+                    if (manual) updateStatus = res.message
+                }
+            }
+            checkingUpdate = false
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        delay(2200)
+        triggerUpdateCheck(manual = false)
     }
 
     fun buildConfig(scene: SceneItem): ConnectionConfig = ConnectionConfig(
@@ -854,8 +909,60 @@ private fun AudioShareHomeScreen(
                     jitterHistory = jitterHistory,
                     appVersion = appVersion,
                     coreVersion = coreVersion,
+                    checkingUpdate = checkingUpdate,
+                    updateStatus = updateStatus,
+                    onCheckUpdate = { triggerUpdateCheck(manual = true) },
                 )
             } else {
+            updateInfo?.let { info ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "发现新版本 v${info.latestVersion}",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            if (info.notes.isNotBlank()) {
+                                Text(
+                                    text = info.notes.lineSequence().firstOrNull().orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(onClick = {
+                                onIgnoreUpdate(info.latestVersion)
+                                updateInfo = null
+                            }) {
+                                Text("忽略")
+                            }
+                            Button(onClick = {
+                                val target = info.apkDownloadUrl ?: info.htmlUrl
+                                runCatching {
+                                    ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
+                                }
+                            }) {
+                                Text("更新")
+                            }
+                        }
+                    }
+                }
+            }
 
             // Hero Connection Card
             Card(
@@ -1382,6 +1489,33 @@ private fun AudioShareHomeScreen(
                     )
                 }
 
+                OutlinedTextField(
+                    value = updateUrl,
+                    onValueChange = {
+                        updateUrl = it
+                        onSaveUpdateUrl(it.trim())
+                    },
+                    label = { Text("自定义更新地址（选填，留空走 GitHub Release）") },
+                    placeholder = { Text(DEFAULT_UPDATE_URL) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedButton(
+                    onClick = { triggerUpdateCheck(manual = true) },
+                    enabled = !checkingUpdate,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (checkingUpdate) "正在检查更新..." else "检查软件更新 (当前 v$appVersion)")
+                }
+                updateStatus?.let { msg ->
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
                 OutlinedButton(
                     onClick = {
                         runCatching {
@@ -1872,6 +2006,9 @@ private fun StatsDetailPage(
     jitterHistory: List<Float>,
     appVersion: String,
     coreVersion: String,
+    checkingUpdate: Boolean,
+    updateStatus: String?,
+    onCheckUpdate: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Card(
@@ -1931,12 +2068,32 @@ private fun StatsDetailPage(
             }
         }
 
-        Text(
-            text = "AudioShare Android v$appVersion\n$coreVersion",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "AudioShare Android v$appVersion",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Medium,
+                )
+                Text(
+                    text = updateStatus ?: coreVersion,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            OutlinedButton(
+                onClick = onCheckUpdate,
+                enabled = !checkingUpdate,
+            ) {
+                Text(if (checkingUpdate) "检查中..." else "检查更新")
+            }
+        }
     }
 }
 

@@ -432,7 +432,7 @@ pub fn run() {
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("AudioShare v0.4.0 - 电脑音频无线分享")
+                .tooltip(concat!("AudioShare v", env!("CARGO_PKG_VERSION"), " - 电脑音频无线分享"))
                 .on_menu_event(|app, event| {
                     let eid = event.id.as_ref();
                     if eid == "src:system" || eid.starts_with("src:app:") {
