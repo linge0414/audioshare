@@ -82,35 +82,13 @@ jobs:
       - name: Build unsigned APK
         working-directory: apps/android
         run: bash gradlew assembleRelease --no-daemon
-      - name: Sign and verify release APK
-        if: github.event_name == 'push'
-        env:
-          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          STORE_PASS: ${{ secrets.ANDROID_STORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          : "${KEYSTORE_B64:?Missing ANDROID_KEYSTORE_BASE64}" "${STORE_PASS:?Missing ANDROID_STORE_PASSWORD}"
-          : "${KEY_ALIAS:?Missing ANDROID_KEY_ALIAS}" "${KEY_PASS:?Missing ANDROID_KEY_PASSWORD}"
-          umask 077
-          key=$(mktemp)
-          trap 'rm -f "$key"' EXIT
-          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$key"
-          tools="$ANDROID_HOME/build-tools/35.0.0"
-          apk=apps/android/app/build/outputs/apk/release/app-release-unsigned.apk
-          "$tools/zipalign" -P 16 -f 4 "$apk" "$RUNNER_TEMP/aligned.apk"
-          mkdir -p release-assets
-          "$tools/apksigner" sign --ks "$key" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out release-assets/audioshare-android.apk "$RUNNER_TEMP/aligned.apk"
-          "$tools/apksigner" verify --verbose release-assets/audioshare-android.apk
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push'
         with:
-          name: android-assets
+          name: unsigned-android
           if-no-files-found: error
-          path: release-assets/audioshare-android.apk
+          path: apps/android/app/build/outputs/apk/release/app-release-unsigned.apk
 
-  publish-release:
+  prepare-draft:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
@@ -119,16 +97,15 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: '*-assets'
           path: artifacts
           merge-multiple: true
-      - name: Verify assets and publish
+      - name: Create draft with desktop and relay binaries
         working-directory: artifacts
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          files=(AudioShare.exe AudioShare-Setup.exe audioshare-pc-cli.exe audioshare-relay-server.exe audioshare-relay-server audioshare-android.apk)
+          files=(AudioShare.exe AudioShare-Setup.exe audioshare-pc-cli.exe audioshare-relay-server.exe audioshare-relay-server)
           for file in "${files[@]}"; do test -s "$file"; done
-          sha256sum "${files[@]}" > SHA256SUMS.txt
-          sha256sum -c SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${files[@]}" SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes "${files[@]}"

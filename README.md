@@ -80,6 +80,10 @@ cargo test --locked -p audioshare-protocol -p audioshare-crypto -p audioshare-p2
 cargo build --locked --release -p audioshare-relay-server
 ```
 
+## CI 与发布
+
+每次向 main 推送或提交 PR 时，GitHub Actions 检查 Windows、Linux、前端与 Android。新版本标签触发构建并创建草稿。维护者在本机执行 `python scripts/publish.py --publish` 完成签名、上传和发布校验。签名库和口令留在本机。详见[发布指南](docs/RELEASE.md)。
+
 ## 代码导航
 
 | 目录 | 主要职责 |

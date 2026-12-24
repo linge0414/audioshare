@@ -17,6 +17,11 @@ android {
     namespace = "com.audioshare.app"
     compileSdk = 35
 
+    // 本地发版使用独立 JNI 输出目录，不覆盖仓库内的预编译库。
+    providers.gradleProperty("audioShareJniDir").orNull?.let { directory ->
+        sourceSets.getByName("main").jniLibs.setSrcDirs(listOf(directory))
+    }
+
     defaultConfig {
         applicationId = "com.audioshare.app"
         minSdk = 26
