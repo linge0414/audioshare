@@ -1,0 +1,20 @@
+@import "tailwindcss";
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+}
+
+:root { color-scheme: dark; }
+select, input { min-width: 0; }
+button:focus-visible, select:focus-visible, input:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
+}
+@media (min-width: 540px) {
+  #root > div { padding: 24px; gap: 16px; max-width: 760px; margin: auto; }
+}

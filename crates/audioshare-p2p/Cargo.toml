@@ -1,0 +1,14 @@
+[package]
+name = "audioshare-p2p"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+audioshare-protocol.workspace = true
+rand = "0.8"
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

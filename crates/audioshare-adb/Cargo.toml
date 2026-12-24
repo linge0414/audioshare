@@ -1,0 +1,9 @@
+[package]
+name = "audioshare-adb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "process", "sync", "time", "rt"] }
+tracing.workspace = true

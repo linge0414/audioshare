@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/audioshare-protocol",
+    "crates/audioshare-crypto",
+    "crates/audioshare-p2p",
+    "crates/audioshare-core",
+    "crates/audioshare-win-audio",
+    "crates/audioshare-adb",
+    "crates/audioshare-android-ffi",
+    "apps/pc-cli",
+    "apps/pc-tauri/src-tauri",
+    "apps/relay-server",
+]
+
+[workspace.package]
+version = "0.3.2"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+audioshare-protocol = { path = "crates/audioshare-protocol" }
+audioshare-crypto = { path = "crates/audioshare-crypto" }
+audioshare-p2p = { path = "crates/audioshare-p2p" }
+audioshare-core = { path = "crates/audioshare-core" }
+audioshare-win-audio = { path = "crates/audioshare-win-audio" }
+audioshare-adb = { path = "crates/audioshare-adb" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

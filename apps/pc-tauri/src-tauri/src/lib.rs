@@ -1,0 +1,500 @@
+mod engine;
+
+use std::sync::Arc;
+
+use audioshare_win_audio::{
+    check_audio_health, list_active_audio_apps, list_output_devices, VIRTUAL_AUDIO_DRIVER_URL,
+};
+use engine::{list_lan_interfaces, ActiveSession, HostStatusSnapshot, StartStreamConfig};
+use serde::Serialize;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, State, WindowEvent};
+use tokio::sync::Mutex;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const AUTOSTART_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const AUTOSTART_VALUE_NAME: &str = "AudioShare";
+
+struct AppState {
+    session: Arc<Mutex<Option<ActiveSession>>>,
+    last_config: Arc<Mutex<Option<StartStreamConfig>>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioHealthDto {
+    has_output_device: bool,
+    device_count: usize,
+    default_device_name: Option<String>,
+    virtual_driver_hint: Option<String>,
+    virtual_driver_url: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioDeviceDto {
+    index: usize,
+    name: String,
+    is_default: bool,
+    sample_rate: u32,
+    channels: u16,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioAppDto {
+    pid: u32,
+    name: String,
+    is_active: bool,
+}
+
+#[tauri::command]
+fn get_audio_health() -> AudioHealthDto {
+    let h = check_audio_health();
+    AudioHealthDto {
+        has_output_device: h.has_output_device,
+        device_count: h.device_count,
+        default_device_name: h.default_device_name,
+        virtual_driver_hint: h.virtual_driver_hint,
+        virtual_driver_url: VIRTUAL_AUDIO_DRIVER_URL,
+    }
+}
+
+#[tauri::command]
+fn list_devices() -> Result<Vec<AudioDeviceDto>, String> {
+    let list = list_output_devices().map_err(|e| e.to_string())?;
+    Ok(list
+        .into_iter()
+        .map(|d| AudioDeviceDto {
+            index: d.index,
+            name: d.name,
+            is_default: d.is_default,
+            sample_rate: d.sample_rate,
+            channels: d.channels,
+        })
+        .collect())
+}
+
+#[tauri::command]
+fn list_audio_apps() -> Result<Vec<AudioAppDto>, String> {
+    let list = list_active_audio_apps().map_err(|e| e.to_string())?;
+    Ok(list
+        .into_iter()
+        .map(|a| AudioAppDto {
+            pid: a.pid,
+            name: a.name,
+            is_active: a.is_active,
+        })
+        .collect())
+}
+
+#[tauri::command]
+async fn start_streaming(
+    config: StartStreamConfig,
+    state: State<'_, AppState>,
+) -> Result<HostStatusSnapshot, String> {
+    *state.last_config.lock().await = Some(config.clone());
+    let mut guard = state.session.lock().await;
+    if let Some(prev) = guard.take() {
+        prev.stop();
+    }
+    let session = ActiveSession::start(config).await?;
+    let snap = session.snapshot().await;
+    *guard = Some(session);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn stop_streaming(state: State<'_, AppState>) -> Result<HostStatusSnapshot, String> {
+    let mut guard = state.session.lock().await;
+    if let Some(prev) = guard.take() {
+        prev.stop();
+    }
+    Ok(idle_snapshot())
+}
+
+#[tauri::command]
+async fn kick_client(id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let guard = state.session.lock().await;
+    if let Some(sess) = guard.as_ref() {
+        sess.kick_client(&id).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn toggle_mute(state: State<'_, AppState>) -> Result<bool, String> {
+    let guard = state.session.lock().await;
+    if let Some(sess) = guard.as_ref() {
+        Ok(sess.toggle_mute())
+    } else {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+async fn get_status(state: State<'_, AppState>) -> Result<HostStatusSnapshot, String> {
+    let guard = state.session.lock().await;
+    match guard.as_ref() {
+        Some(sess) => Ok(sess.snapshot().await),
+        None => Ok(idle_snapshot()),
+    }
+}
+
+#[tauri::command]
+fn get_autostart() -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("reg")
+            .args(["query", AUTOSTART_REG_KEY, "/v", AUTOSTART_VALUE_NAME])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[tauri::command]
+fn set_autostart(enabled: bool) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if enabled {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let value = format!("\"{}\"", exe.display());
+            let out = std::process::Command::new("reg")
+                .args([
+                    "add",
+                    AUTOSTART_REG_KEY,
+                    "/v",
+                    AUTOSTART_VALUE_NAME,
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &value,
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(true)
+        } else {
+            let _ = std::process::Command::new("reg")
+                .args(["delete", AUTOSTART_REG_KEY, "/v", AUTOSTART_VALUE_NAME, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            Ok(false)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Ok(false)
+    }
+}
+
+fn idle_snapshot() -> HostStatusSnapshot {
+    HostStatusSnapshot {
+        running: false,
+        muted: false,
+        source_desc: "未启动".into(),
+        port: 19000,
+        lan_interfaces: list_lan_interfaces(),
+        adb_enabled: false,
+        relay_enabled: false,
+        relay_connected: false,
+        relay_url: String::new(),
+        room_id: String::new(),
+        relay_key: String::new(),
+        host_fingerprint: String::new(),
+        room_fingerprint: String::new(),
+        preset: "balanced".into(),
+        local_clients: 0,
+        relay_clients: 0,
+        p2p_clients: 0,
+        bitrate_kbps: 0.0,
+        packets_sent: 0,
+        clients: Vec::new(),
+    }
+}
+
+#[cfg(windows)]
+fn acquire_single_instance_mutex() -> bool {
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *mut core::ffi::c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut core::ffi::c_void;
+        fn GetLastError() -> u32;
+    }
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    let name: Vec<u16> = "Global\\AudioShareDesktopSingleInstanceMutex\0"
+        .encode_utf16()
+        .collect();
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
+        if handle.is_null() {
+            return true;
+        }
+        // Intentionally leak mutex handle for process lifetime.
+        GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}
+
+#[cfg(windows)]
+fn spawn_global_hotkey_listener(
+    session: Arc<Mutex<Option<ActiveSession>>>,
+    last_config: Arc<Mutex<Option<StartStreamConfig>>>,
+) {
+    #[repr(C)]
+    struct WinPoint {
+        x: i32,
+        y: i32,
+    }
+    #[repr(C)]
+    struct WinMsg {
+        hwnd: *mut core::ffi::c_void,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: WinPoint,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterHotKey(
+            hwnd: *mut core::ffi::c_void,
+            id: i32,
+            fs_modifiers: u32,
+            vk: u32,
+        ) -> i32;
+        fn UnregisterHotKey(hwnd: *mut core::ffi::c_void, id: i32) -> i32;
+        fn GetMessageW(
+            lp_msg: *mut WinMsg,
+            hwnd: *mut core::ffi::c_void,
+            msg_filter_min: u32,
+            msg_filter_max: u32,
+        ) -> i32;
+    }
+    const WM_HOTKEY: u32 = 0x0312;
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_NOREPEAT: u32 = 0x4000;
+    const VK_M: u32 = 0x4D;
+    const VK_S: u32 = 0x53;
+    const HK_MUTE: i32 = 1;
+    const HK_TOGGLE: i32 = 2;
+
+    std::thread::spawn(move || unsafe {
+        let m_ok = RegisterHotKey(
+            std::ptr::null_mut(),
+            HK_MUTE,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            VK_M,
+        ) != 0;
+        let s_ok = RegisterHotKey(
+            std::ptr::null_mut(),
+            HK_TOGGLE,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            VK_S,
+        ) != 0;
+        if !m_ok && !s_ok {
+            tracing::warn!("global hotkeys Ctrl+Alt+M / Ctrl+Alt+S unavailable (already in use)");
+            return;
+        }
+        let mut msg = std::mem::zeroed::<WinMsg>();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            if msg.message == WM_HOTKEY {
+                match msg.w_param as i32 {
+                    HK_MUTE => {
+                        let sess = session.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(active) = sess.lock().await.as_ref() {
+                                let muted = active.toggle_mute();
+                                tracing::info!("hotkey Ctrl+Alt+M -> muted={muted}");
+                            }
+                        });
+                    }
+                    HK_TOGGLE => {
+                        let sess = session.clone();
+                        let last = last_config.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let mut guard = sess.lock().await;
+                            if let Some(prev) = guard.take() {
+                                prev.stop();
+                                tracing::info!("hotkey Ctrl+Alt+S -> stopped");
+                            } else if let Some(cfg) = last.lock().await.clone() {
+                                if let Ok(active) = ActiveSession::start(cfg).await {
+                                    *guard = Some(active);
+                                    tracing::info!("hotkey Ctrl+Alt+S -> started");
+                                }
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if m_ok {
+            UnregisterHotKey(std::ptr::null_mut(), HK_MUTE);
+        }
+        if s_ok {
+            UnregisterHotKey(std::ptr::null_mut(), HK_TOGGLE);
+        }
+    });
+}
+
+pub fn run() {
+    #[cfg(windows)]
+    if !acquire_single_instance_mutex() {
+        // Prevent duplicate AudioShare processes from fighting over port 19000.
+        return;
+    }
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .manage(AppState {
+            session: Arc::new(Mutex::new(None)),
+            last_config: Arc::new(Mutex::new(None)),
+        })
+        .setup(|app| {
+            #[cfg(windows)]
+            {
+                let st = app.state::<AppState>();
+                spawn_global_hotkey_listener(st.session.clone(), st.last_config.clone());
+            }
+            let show_i = MenuItem::with_id(app, "show", "打开 AudioShare 面板", true, None::<&str>)?;
+            let mute_i = MenuItem::with_id(
+                app,
+                "mute",
+                "静音 / 恢复声音 (Ctrl+Alt+M)",
+                true,
+                None::<&str>,
+            )?;
+            let toggle_i = MenuItem::with_id(
+                app,
+                "toggle",
+                "开始 / 停止推流 (Ctrl+Alt+S)",
+                true,
+                None::<&str>,
+            )?;
+            let quit_i = MenuItem::with_id(app, "quit", "退出 AudioShare", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_i, &mute_i, &toggle_i, &quit_i])?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("AudioShare - 电脑音频无线分享")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "mute" => {
+                        let st = app.state::<AppState>();
+                        let sess = st.session.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(active) = sess.lock().await.as_ref() {
+                                active.toggle_mute();
+                            }
+                        });
+                    }
+                    "toggle" => {
+                        let st = app.state::<AppState>();
+                        let sess = st.session.clone();
+                        let last = st.last_config.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let mut guard = sess.lock().await;
+                            if let Some(prev) = guard.take() {
+                                prev.stop();
+                            } else {
+                                let cfg_opt = last.lock().await.clone();
+                                if let Some(cfg) = cfg_opt {
+                                    if let Ok(active) = ActiveSession::start(cfg).await {
+                                        *guard = Some(active);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    "quit" => {
+                        let st = app.state::<AppState>();
+                        let sess = st.session.clone();
+                        tauri::async_runtime::block_on(async move {
+                            if let Some(prev) = sess.lock().await.take() {
+                                prev.stop();
+                            }
+                        });
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(win) = app.get_webview_window("main") {
+                            if win.is_visible().unwrap_or(false) {
+                                let _ = win.hide();
+                            } else {
+                                let _ = win.show();
+                                let _ = win.unminimize();
+                                let _ = win.set_focus();
+                            }
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _ = tray_builder.build(app)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the window hides it to the system tray instead of killing audio streaming.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let _ = window.hide();
+                api.prevent_close();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_audio_health,
+            list_devices,
+            list_audio_apps,
+            start_streaming,
+            stop_streaming,
+            kick_client,
+            toggle_mute,
+            get_status,
+            get_autostart,
+            set_autostart
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running AudioShare Tauri application");
+}

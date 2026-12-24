@@ -1,0 +1,17 @@
+[package]
+name = "audioshare-android-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+audioshare-core.workspace = true
+audioshare-crypto.workspace = true
+audioshare-protocol.workspace = true
+bytemuck = "1"
+jni = "0.21"
+serde.workspace = true
+serde_json.workspace = true
