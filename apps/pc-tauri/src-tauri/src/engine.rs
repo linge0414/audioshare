@@ -58,11 +58,16 @@ pub struct ConnectedClientDto {
     pub device_name: String,
     pub channel: String,
     pub addr: String,
+    pub quality: String, // "good" | "fair" | "poor"
+    pub lost_packets: u32,
+    pub jitter_ms: u16,
+    pub idle_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostStatusSnapshot {
+    pub version: String,
     pub running: bool,
     pub muted: bool,
     pub source_desc: String,
@@ -101,6 +106,9 @@ struct ConnectedClient {
     addr: String,
     kick_tx: watch::Sender<bool>,
     transport: ClientTransport,
+    lost_packets: AtomicU64,
+    jitter_ms: AtomicU64,
+    last_seen_ms: AtomicU64,
 }
 
 struct SharedHostState {
@@ -122,6 +130,7 @@ struct SharedHostState {
     packets_sent: AtomicU64,
     bytes_sent: AtomicU64,
     bitrate_kbps_x10: AtomicU64,
+    waveform: std::sync::Mutex<[u8; 20]>,
 }
 
 pub struct ActiveSession {
@@ -272,6 +281,7 @@ impl ActiveSession {
             packets_sent: AtomicU64::new(0),
             bytes_sent: AtomicU64::new(0),
             bitrate_kbps_x10: AtomicU64::new(0),
+            waveform: std::sync::Mutex::new([0u8; 20]),
         });
 
         // Background UDP demuxer: handles STUN responses + P2P hole-punch PING/PONG on shared socket.
@@ -356,6 +366,42 @@ impl ActiveSession {
 
                         while accum_f32.len() >= needed {
                             let frame_f32: Vec<f32> = accum_f32.drain(..needed).collect();
+                            let is_muted = fanout_state.muted.load(Ordering::Relaxed);
+
+                            // Update lightweight 20-bar real-time waveform envelope for desktop UI.
+                            if let Ok(mut bars) = fanout_state.waveform.lock() {
+                                if is_muted {
+                                    for b in bars.iter_mut() {
+                                        *b = b.saturating_sub(14);
+                                    }
+                                } else {
+                                    let band_len = (frame_f32.len() / 20).max(1);
+                                    for (idx, bar) in bars.iter_mut().enumerate() {
+                                        let start = (idx * band_len).min(frame_f32.len());
+                                        let end = ((idx + 1) * band_len).min(frame_f32.len());
+                                        let sum_sq: f32 = frame_f32[start..end]
+                                            .iter()
+                                            .map(|s| s * s)
+                                            .sum();
+                                        let rms = if end > start {
+                                            (sum_sq / (end - start) as f32).sqrt()
+                                        } else {
+                                            0.0
+                                        };
+                                        let level = (rms * 280.0).min(100.0) as u8;
+                                        *bar = if level > *bar {
+                                            level
+                                        } else {
+                                            ((*bar as f32 * 0.78) as u8).max(level)
+                                        };
+                                    }
+                                }
+                            }
+
+                            if is_muted {
+                                continue;
+                            }
+
                             let clients_guard = fanout_state.clients.read().await;
                             let relay_cnt = fanout_state.relay_clients.load(Ordering::Relaxed);
                             let now = Instant::now();
@@ -375,10 +421,6 @@ impl ActiveSession {
                             fanout_state
                                 .p2p_clients
                                 .store(p2p_targets.len(), Ordering::Relaxed);
-
-                            if fanout_state.muted.load(Ordering::Relaxed) {
-                                continue;
-                            }
 
                             if clients_guard.is_empty() && relay_cnt == 0 && p2p_targets.is_empty() {
                                 continue;
@@ -502,6 +544,7 @@ impl ActiveSession {
 
     pub async fn snapshot(&self) -> HostStatusSnapshot {
         let now = Instant::now();
+        let now_epoch_ms = now_ms();
         let mut client_list = Vec::new();
         let local_clients_map = self.state.clients.read().await;
         let local_clients = local_clients_map.len();
@@ -510,11 +553,26 @@ impl ActiveSession {
                 ClientTransport::LanUdp(_) => "Wi-Fi UDP",
                 ClientTransport::StreamTcp(_) => "USB / TCP",
             };
+            let lost = c.lost_packets.load(Ordering::Relaxed) as u32;
+            let jitter = c.jitter_ms.load(Ordering::Relaxed) as u16;
+            let seen_ms = c.last_seen_ms.load(Ordering::Relaxed);
+            let idle_secs = now_epoch_ms.saturating_sub(seen_ms) / 1000;
+            let quality = if idle_secs > 6 || jitter > 120 {
+                "poor"
+            } else if jitter > 45 {
+                "fair"
+            } else {
+                "good"
+            };
             client_list.push(ConnectedClientDto {
                 id: format!("local:{id}"),
                 device_name: c.device_name.clone(),
                 channel: channel.to_string(),
                 addr: c.addr.clone(),
+                quality: quality.to_string(),
+                lost_packets: lost,
+                jitter_ms: jitter,
+                idle_secs,
             });
         }
         drop(local_clients_map);
@@ -522,12 +580,24 @@ impl ActiveSession {
         let p2p_map = self.state.p2p_peers.read().await;
         for (token, p) in p2p_map.iter() {
             if let Some(addr) = p.remote_addr {
-                if now.duration_since(p.last_seen) < Duration::from_secs(10) {
+                let idle_secs = now.duration_since(p.last_seen).as_secs();
+                if idle_secs < 10 {
+                    let quality = if idle_secs > 6 {
+                        "poor"
+                    } else if idle_secs > 3 {
+                        "fair"
+                    } else {
+                        "good"
+                    };
                     client_list.push(ConnectedClientDto {
                         id: format!("p2p:{}", audioshare_p2p::encode_token_hex(token)),
                         device_name: format!("手机 ({})", p.peer_id),
                         channel: "P2P 直连".to_string(),
                         addr: addr.to_string(),
+                        quality: quality.to_string(),
+                        lost_packets: 0,
+                        jitter_ms: 0,
+                        idle_secs,
                     });
                 }
             }
@@ -541,6 +611,7 @@ impl ActiveSession {
             .map(|d| d.clone())
             .unwrap_or_default();
         HostStatusSnapshot {
+            version: env!("CARGO_PKG_VERSION").to_string(),
             running: true,
             muted: self.state.muted.load(Ordering::Relaxed),
             source_desc,
@@ -578,6 +649,14 @@ impl ActiveSession {
                 .await
                 .retain(|tok, _| audioshare_p2p::encode_token_hex(tok) != hex_tok);
         }
+    }
+
+    pub fn waveform(&self) -> Vec<u8> {
+        self.state
+            .waveform
+            .lock()
+            .map(|b| b.to_vec())
+            .unwrap_or_else(|_| vec![0u8; 20])
     }
 
     pub fn toggle_mute(&self) -> bool {
@@ -746,6 +825,9 @@ async fn handle_direct_client(
                 addr: udp_target.to_string(),
                 kick_tx,
                 transport: ClientTransport::LanUdp(udp_target),
+                lost_packets: AtomicU64::new(0),
+                jitter_ms: AtomicU64::new(0),
+                last_seen_ms: AtomicU64::new(now_ms()),
             },
         );
 
@@ -759,9 +841,17 @@ async fn handle_direct_client(
                 }
                 line_res = lines.next_line() => {
                     let Ok(Some(line)) = line_res else { break };
-                    if let Ok(ControlMessage::Heartbeat { client_time_ms, .. }) =
-                        serde_json::from_str::<ControlMessage>(&line)
+                    if let Ok(ControlMessage::Heartbeat {
+                        client_time_ms,
+                        lost_packets,
+                        jitter_ms,
+                    }) = serde_json::from_str::<ControlMessage>(&line)
                     {
+                        if let Some(c) = state.clients.read().await.get(&client_id) {
+                            c.lost_packets.store(lost_packets as u64, Ordering::Relaxed);
+                            c.jitter_ms.store(jitter_ms as u64, Ordering::Relaxed);
+                            c.last_seen_ms.store(now_ms(), Ordering::Relaxed);
+                        }
                         let _ = write_json_line(
                             &mut writer,
                             &ControlMessage::HeartbeatAck {
@@ -783,6 +873,9 @@ async fn handle_direct_client(
                 addr: peer_addr.to_string(),
                 kick_tx,
                 transport: ClientTransport::StreamTcp(tcp_tx),
+                lost_packets: AtomicU64::new(0),
+                jitter_ms: AtomicU64::new(0),
+                last_seen_ms: AtomicU64::new(now_ms()),
             },
         );
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { QRCodeSVG } from "qrcode.react";
 import {
@@ -9,7 +10,13 @@ import {
   ChevronDown,
   ChevronUp,
   Globe,
+  Maximize2,
+  Minimize2,
+  Minus,
+  Pin,
+  PinOff,
   Play,
+  QrCode,
   RefreshCw,
   ShieldCheck,
   Smartphone,
@@ -54,9 +61,14 @@ interface ConnectedClient {
   deviceName: string;
   channel: string;
   addr: string;
+  quality: "good" | "fair" | "poor";
+  lostPackets: number;
+  jitterMs: number;
+  idleSecs: number;
 }
 
 interface HostStatus {
+  version: string;
   running: boolean;
   muted: boolean;
   sourceDesc: string;
@@ -94,11 +106,82 @@ function randomRoomCode(): string {
   return out;
 }
 
+function WaveformCanvas({
+  bars,
+  active,
+  muted,
+  compact = false,
+}: {
+  bars: number[];
+  active: boolean;
+  muted: boolean;
+  compact?: boolean;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth || (compact ? 110 : 320);
+    const h = canvas.clientHeight || (compact ? 24 : 38);
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const count = bars.length || 20;
+    const gap = compact ? 2 : 4;
+    const barW = Math.max(2, (w - gap * (count - 1)) / count);
+    const grad = ctx.createLinearGradient(0, h, 0, 0);
+    if (!active) {
+      grad.addColorStop(0, "rgba(100,116,139,0.25)");
+      grad.addColorStop(1, "rgba(148,163,184,0.35)");
+    } else if (muted) {
+      grad.addColorStop(0, "rgba(245,158,11,0.4)");
+      grad.addColorStop(1, "rgba(251,191,36,0.75)");
+    } else {
+      grad.addColorStop(0, "#2563eb");
+      grad.addColorStop(0.6, "#06b6d4");
+      grad.addColorStop(1, "#34d399");
+    }
+    ctx.fillStyle = grad;
+
+    for (let i = 0; i < count; i++) {
+      const val = active ? Math.max(4, bars[i] ?? 0) : 6;
+      const bh = Math.max(3, (val / 100) * (h - 2));
+      const x = i * (barW + gap);
+      const y = (h - bh) / 2;
+      const r = Math.min(barW / 2, bh / 2);
+      ctx.beginPath();
+      ctx.roundRect(x, y, barW, bh, r);
+      ctx.fill();
+    }
+  }, [bars, active, muted, compact]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className={compact ? "w-24 h-6 shrink-0" : "w-full h-9"}
+    />
+  );
+}
+
 export default function App() {
+  const appWindow = useMemo(() => getCurrentWindow(), []);
   const [health, setHealth] = useState<AudioHealth | null>(null);
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [apps, setApps] = useState<AudioApp[]>([]);
   const [status, setStatus] = useState<HostStatus | null>(null);
+  const [waveform, setWaveform] = useState<number[]>(() => Array(20).fill(0));
+
+  const [miniMode, setMiniMode] = useState(false);
+  const [alwaysOnTop, setAlwaysOnTop] = useState(false);
+  const [qrExpanded, setQrExpanded] = useState<boolean>(
+    () => localStorage.getItem("as_qr_expanded") !== "false"
+  );
 
   const [sourceMode, setSourceMode] = useState<"system" | "app">(() =>
     localStorage.getItem("as_source_mode") === "app" ? "app" : "system"
@@ -206,6 +289,53 @@ export default function App() {
     return () => clearInterval(timer);
   }, [selectedLanIp]);
 
+  // Smooth ~12fps waveform polling while streaming
+  useEffect(() => {
+    if (!status?.running) {
+      setWaveform(Array(20).fill(0));
+      return;
+    }
+    const timer = setInterval(async () => {
+      try {
+        const bars = await invoke<number[]>("get_waveform");
+        if (Array.isArray(bars) && bars.length > 0) {
+          setWaveform(bars);
+        }
+      } catch {
+        // ignore
+      }
+    }, 85);
+    return () => clearInterval(timer);
+  }, [status?.running]);
+
+  const handleToggleMiniMode = async () => {
+    const next = !miniMode;
+    setMiniMode(next);
+    try {
+      if (next) {
+        await appWindow.setAlwaysOnTop(true);
+        setAlwaysOnTop(true);
+        await appWindow.setSize(new LogicalSize(320, 68));
+      } else {
+        await appWindow.setSize(new LogicalSize(480, 760));
+        await appWindow.setAlwaysOnTop(false);
+        setAlwaysOnTop(false);
+      }
+    } catch {
+      // ignore window resize error on restricted env
+    }
+  };
+
+  const handleTogglePin = async () => {
+    const next = !alwaysOnTop;
+    setAlwaysOnTop(next);
+    try {
+      await appWindow.setAlwaysOnTop(next);
+    } catch {
+      // ignore
+    }
+  };
+
   const handleToggleStream = async () => {
     setBusy(true);
     setErrorMsg(null);
@@ -253,6 +383,7 @@ export default function App() {
   };
 
   const activeIp = selectedLanIp || status?.lanInterfaces?.[0]?.ip || "127.0.0.1";
+  const versionLabel = status?.version || "0.4.0";
 
   const pairUri = useMemo(() => {
     const params = new URLSearchParams();
@@ -273,390 +404,558 @@ export default function App() {
   const isRunning = status?.running ?? false;
   const totalClients = (status?.localClients ?? 0) + (status?.relayClients ?? 0);
 
-  return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 p-4 flex flex-col gap-3">
-      {/* Header */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2.5">
-          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-500 to-cyan-400 flex items-center justify-center shadow-lg shadow-blue-500/20">
-            <Activity className="w-5 h-5 text-white" />
-          </div>
-          <div>
-            <h1 className="text-base font-semibold leading-tight">AudioShare</h1>
-            <p className="text-[11px] text-slate-400">低延迟音频 · 端到端加密</p>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          {isRunning && (
-            <button
-              onClick={handleToggleMute}
-              className={`p-2 rounded-xl border transition cursor-pointer ${
-                status?.muted
-                  ? "bg-amber-500/20 border-amber-500/50 text-amber-300"
-                  : "bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800"
-              }`}
-              title="静音 / 恢复声音 (Ctrl+Alt+M)"
-            >
-              {status?.muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-            </button>
-          )}
-          <button
-            onClick={handleToggleStream}
-            disabled={busy || (health !== null && !health.hasOutputDevice)}
-            className={`px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-1.5 transition cursor-pointer disabled:opacity-40 ${
-              isRunning
-                ? "bg-rose-500/90 hover:bg-rose-500 text-white"
-                : "bg-blue-500 hover:bg-blue-400 text-white shadow-md shadow-blue-500/25"
-            }`}
-            title="全局快捷键: Ctrl+Alt+S"
-          >
-            {isRunning ? <Square className="w-3.5 h-3.5 fill-current" /> : <Play className="w-3.5 h-3.5 fill-current" />}
-            {isRunning ? "停止推流" : "开始推流"}
-          </button>
-        </div>
-      </div>
-
-      {/* Missing Audio Device Guidance */}
-      {health && !health.hasOutputDevice && (
-        <div className="rounded-xl bg-amber-500/15 border border-amber-500/40 p-3 text-xs text-amber-200 flex flex-col gap-2">
-          <div className="flex items-start gap-2">
-            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
-            <span>{health.virtualDriverHint}</span>
-          </div>
-          <button
-            onClick={() => openUrl(health.virtualDriverUrl)}
-            className="self-start px-3 py-1.5 rounded-lg bg-amber-500 text-slate-950 font-medium hover:bg-amber-400 transition cursor-pointer"
-          >
-            前往下载轻量虚拟声卡 (VB-Cable)
-          </button>
-        </div>
-      )}
-
-      {errorMsg && (
-        <div className="rounded-xl bg-rose-500/15 border border-rose-500/40 px-3 py-2 text-xs text-rose-200">
-          {errorMsg}
-        </div>
-      )}
-
-      {/* QR Pairing & Telemetry Card */}
-      <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 flex gap-3.5 items-center">
-        <div className="bg-white p-1 rounded-xl shrink-0">
-          <QRCodeSVG value={pairUri} size={116} marginSize={4} level="M" />
-        </div>
-        <div className="flex-1 min-w-0 flex flex-col gap-1.5 text-xs">
-          <div className="flex items-center gap-1.5">
-            <span
-              className={`w-2 h-2 rounded-full ${
-                !isRunning
-                  ? "bg-slate-600"
-                  : status?.muted
-                    ? "bg-amber-400"
-                    : "bg-emerald-400 animate-pulse"
-              }`}
-            />
-            <span className="font-medium text-slate-100 truncate">
-              {isRunning
-                ? status?.muted
-                  ? `已静音 · ${totalClients} 台手机在线`
-                  : `推流中 · ${totalClients} 台手机在线`
-                : "手机端扫码即可一键连接"}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-1.5 text-slate-300">
-            <Wifi className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-            {status && status.lanInterfaces.length > 1 ? (
-              <select
-                title={activeIp + ":" + port}
-                value={activeIp}
-                onChange={(e) => setSelectedLanIp(e.target.value)}
-                className="bg-slate-800 border border-slate-700 rounded-md px-1.5 py-0.5 text-xs text-slate-100 flex-1 min-w-0 truncate"
-              >
-                {status.lanInterfaces.map((ifc) => (
-                  <option key={ifc.ip} value={ifc.ip}>
-                    {ifc.ip}:{port} ({ifc.name})
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <span className="font-mono text-[11px] truncate">
-                {activeIp}:{port}
-              </span>
-            )}
-          </div>
-
-          <div className="flex items-center gap-1.5 text-slate-400 text-[11px]">
-            <Usb className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-            <span>
-              {isRunning
-                ? status?.adbEnabled
-                  ? "USB 自动隧道已就绪"
-                  : "未检测到 ADB"
-                : "插线自动建立 ADB 隧道"}
-            </span>
-          </div>
-
-          {isRunning && (
-            <div className="flex items-center gap-1.5 text-emerald-300 text-[11px]">
-              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-              <span className="font-mono truncate">
-                Key {status?.roomFingerprint} · {status?.bitrateKbps.toFixed(1)} kbps
-              </span>
-            </div>
-          )}
-
-          {status?.relayEnabled && (
-            <div className="flex items-center gap-1.5 text-violet-300 text-[11px]">
-              <Globe className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">
-                {status.relayConnected
-                  ? status.p2pClients > 0
-                    ? `中继在线 · P2P直连 ${status.p2pClients} 台`
-                    : `中继: 在线 (${status.roomId})`
-                  : "中继: 重连中..."}
-              </span>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Connected Clients List */}
-      {isRunning && status && status.clients && status.clients.length > 0 && (
-        <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3 flex flex-col gap-1.5">
-          <div className="text-[11px] font-medium text-slate-400 flex items-center gap-1.5">
-            <Smartphone className="w-3.5 h-3.5 text-emerald-400" />
-            已连接设备 ({status.clients.length})
-          </div>
-          {status.clients.map((c) => (
-            <div
-              key={c.id}
-              className="flex items-center justify-between gap-2 bg-slate-950 border border-slate-800/80 rounded-xl px-2.5 py-1.5 text-xs"
-            >
-              <div className="min-w-0 flex-1">
-                <div className="text-slate-100 truncate font-medium">{c.deviceName}</div>
-                <div className="text-[11px] text-slate-400 truncate">
-                  {c.channel} · {c.addr}
-                </div>
-              </div>
-              <button
-                onClick={() => handleKickClient(c.id)}
-                className="p-1 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 transition cursor-pointer"
-                title="断开该设备"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {/* Audio Source Section */}
-      <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 flex flex-col gap-2.5">
-        <div className="flex items-center justify-between">
-          <div className="flex gap-1.5 bg-slate-950 p-1 rounded-xl border border-slate-800">
-            <button
-              disabled={isRunning}
-              onClick={() => setSourceMode("system")}
-              className={`px-2.5 py-1 rounded-lg text-xs flex items-center gap-1.5 transition cursor-pointer disabled:opacity-75 ${
-                sourceMode === "system" ? "bg-slate-800 text-white font-medium" : "text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              <Speaker className="w-3.5 h-3.5" /> 系统全局
-            </button>
-            <button
-              disabled={isRunning}
-              onClick={() => setSourceMode("app")}
-              className={`px-2.5 py-1 rounded-lg text-xs flex items-center gap-1.5 transition cursor-pointer disabled:opacity-75 ${
-                sourceMode === "app" ? "bg-slate-800 text-white font-medium" : "text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              <AppWindow className="w-3.5 h-3.5" /> 单应用采集
-            </button>
-          </div>
-
-          <button
-            onClick={refreshAudioMeta}
-            className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition cursor-pointer"
-            title="刷新设备与应用列表"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-          </button>
-        </div>
-
-        {sourceMode === "system" ? (
-          <select
-            disabled={isRunning}
-            value={selectedDevice === null ? "" : String(selectedDevice)}
-            onChange={(e) => setSelectedDevice(e.target.value === "" ? null : Number(e.target.value))}
-            className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-100 disabled:opacity-75"
-          >
-            <option value="">跟随 Windows 默认输出设备</option>
-            {devices.map((d) => (
-              <option key={d.index} value={d.index}>
-                {d.isDefault ? "★ " : ""}
-                {d.name} ({d.sampleRate} Hz)
-              </option>
-            ))}
-          </select>
-        ) : apps.length > 0 ? (
-          <select
-            disabled={isRunning}
-            value={selectedPid === null ? "" : String(selectedPid)}
-            onChange={(e) => setSelectedPid(Number(e.target.value))}
-            className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-100 disabled:opacity-75"
-          >
-            {apps.map((a) => (
-              <option key={a.pid} value={a.pid}>
-                {a.isActive ? "[播放中] " : "[空闲] "}
-                {a.name} (PID {a.pid})
-              </option>
-            ))}
-          </select>
-        ) : (
-          <div className="text-xs text-slate-400 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2">
-            未发现活跃音频应用，请先在音乐/浏览器中播放声音后点右上角刷新。
-          </div>
-        )}
-      </div>
-
-      {/* Quality Preset & Local Options */}
-      <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 flex flex-col gap-2.5">
-        <div className="flex items-center justify-between text-xs">
-          <span className="text-slate-300 font-medium">Opus 音质与延迟预设</span>
-          <label className="flex items-center gap-1.5 text-slate-400 cursor-pointer">
-            <input
-              type="checkbox"
-              disabled={isRunning}
-              checked={enableAdb}
-              onChange={(e) => setEnableAdb(e.target.checked)}
-              className="accent-blue-500"
-            />
-            自动 USB 隧道
-          </label>
-        </div>
-        <div className="grid grid-cols-3 gap-2">
-          {PRESETS.map((p) => (
-            <button
-              key={p.id}
-              disabled={isRunning}
-              onClick={() => setPreset(p.id)}
-              className={`rounded-xl border px-2.5 py-2 text-left transition cursor-pointer disabled:opacity-75 ${
-                preset === p.id
-                  ? "bg-blue-500/15 border-blue-500 text-blue-200"
-                  : "bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700"
-              }`}
-            >
-              <div className="text-xs font-medium">{p.label}</div>
-              <div className="text-[11px] opacity-75">{p.desc}</div>
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* Daily Automation Options */}
-      <div className="rounded-2xl bg-slate-900 border border-slate-800 px-3.5 py-2.5 flex items-center justify-between text-xs text-slate-300">
-        <label className="flex items-center gap-1.5 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={autoBoot}
-            onChange={(e) => handleToggleAutoBoot(e.target.checked)}
-            className="accent-blue-500"
-          />
-          开机自启
-        </label>
-        <label className="flex items-center gap-1.5 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={autoStartStream}
-            onChange={(e) => {
-              const v = e.target.checked;
-              setAutoStartStream(v);
-              localStorage.setItem("as_autostream", String(v));
-            }}
-            className="accent-blue-500"
-          />
-          打开软件自动推流
-        </label>
-      </div>
-
-      {/* Public Relay Collapsible Section */}
-      <div className="rounded-2xl bg-slate-900 border border-slate-800 overflow-hidden">
-        <button
-          onClick={() => setShowRelay((v) => !v)}
-          className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs font-medium text-slate-300 hover:bg-slate-800/60 transition cursor-pointer"
+  // Mini Floating Bar Mode
+  if (miniMode) {
+    return (
+      <div
+        data-tauri-drag-region
+        className="h-screen w-screen bg-slate-950/95 border border-slate-700/70 rounded-2xl px-3 flex items-center gap-2.5 select-none shadow-2xl"
+      >
+        <div
+          data-tauri-drag-region
+          className="flex items-center gap-2 min-w-0 flex-1 cursor-move"
         >
-          <span className="flex items-center gap-1.5">
-            <Globe className="w-3.5 h-3.5 text-violet-400" />
-            公网中继与高级端口设置（选填）
+          <span
+            className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+              !isRunning
+                ? "bg-slate-600"
+                : status?.muted
+                  ? "bg-amber-400"
+                  : "bg-emerald-400 animate-pulse"
+            }`}
+          />
+          <WaveformCanvas
+            bars={waveform}
+            active={isRunning}
+            muted={status?.muted ?? false}
+            compact
+          />
+          <span className="text-[11px] font-mono text-slate-300 truncate">
+            {isRunning ? `${status?.bitrateKbps.toFixed(0)}k` : "待机"}
           </span>
-          {showRelay ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+        </div>
+
+        <button
+          onClick={handleToggleMute}
+          disabled={!isRunning}
+          className={`p-1.5 rounded-lg border transition cursor-pointer disabled:opacity-40 ${
+            status?.muted
+              ? "bg-amber-500/20 border-amber-500/50 text-amber-300"
+              : "bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800"
+          }`}
+          title="静音 (Ctrl+Alt+M)"
+        >
+          {status?.muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
         </button>
 
-        {showRelay && (
-          <div className="px-3.5 pb-3.5 pt-1 flex flex-col gap-2 text-xs border-t border-slate-800/80">
-            <div className="grid grid-cols-3 gap-2">
-              <div className="col-span-2">
-                <label className="text-[11px] text-slate-400 block mb-1">中继 WSS 地址</label>
-                <input
-                  disabled={isRunning}
-                  value={relayUrl}
-                  onChange={(e) => setRelayUrl(e.target.value)}
-                  placeholder="wss://relay.example.com/ws"
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-75"
-                />
-              </div>
-              <div>
-                <label className="text-[11px] text-slate-400 block mb-1">本地端口</label>
-                <input
-                  disabled={isRunning}
-                  type="number"
-                  value={port}
-                  onChange={(e) => setPort(Number(e.target.value) || 19000)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-75"
-                />
-              </div>
-            </div>
+        <button
+          onClick={handleToggleStream}
+          disabled={busy || (health !== null && !health.hasOutputDevice)}
+          className={`p-1.5 rounded-lg transition cursor-pointer disabled:opacity-40 ${
+            isRunning
+              ? "bg-rose-500/90 hover:bg-rose-500 text-white"
+              : "bg-blue-500 hover:bg-blue-400 text-white"
+          }`}
+          title={isRunning ? "停止推流 (Ctrl+Alt+S)" : "开始推流"}
+        >
+          {isRunning ? <Square className="w-3.5 h-3.5 fill-current" /> : <Play className="w-3.5 h-3.5 fill-current" />}
+        </button>
 
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="text-[11px] text-slate-400 block mb-1">房间号</label>
-                <div className="flex gap-1">
-                  <input
-                    disabled={isRunning}
-                    value={roomId}
-                    onChange={(e) => setRoomId(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-100 disabled:opacity-75"
-                  />
-                  <button
-                    disabled={isRunning}
-                    onClick={() => setRoomId(randomRoomCode())}
-                    className="px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer disabled:opacity-75"
-                    title="随机房间号"
-                  >
-                    🎲
-                  </button>
-                </div>
-              </div>
-              <div>
-                <label className="text-[11px] text-slate-400 block mb-1">Access Key</label>
-                <input
-                  disabled={isRunning}
-                  type="password"
-                  value={relayKey}
-                  onChange={(e) => setRelayKey(e.target.value)}
-                  placeholder="中继访问密钥"
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-75"
-                />
-              </div>
-            </div>
+        <button
+          onClick={handleToggleMiniMode}
+          className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:bg-slate-800 transition cursor-pointer"
+          title="展开主窗口"
+        >
+          <Maximize2 className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-gradient-to-b from-slate-950 via-[#090f1d] to-slate-950 text-slate-100 flex flex-col border border-slate-800/80">
+      {/* Custom Title Bar */}
+      <div
+        data-tauri-drag-region
+        className="h-10 px-3.5 flex items-center justify-between bg-slate-950/80 backdrop-blur border-b border-slate-800/70 select-none shrink-0"
+      >
+        <div data-tauri-drag-region className="flex items-center gap-2 min-w-0">
+          <div className="w-5 h-5 rounded-md bg-gradient-to-br from-blue-500 to-cyan-400 flex items-center justify-center">
+            <Activity className="w-3.5 h-3.5 text-white" />
           </div>
-        )}
+          <span data-tauri-drag-region className="text-xs font-semibold tracking-wide text-slate-100">
+            AudioShare
+          </span>
+          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-slate-800/90 text-slate-400 border border-slate-700/60">
+            v{versionLabel}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-1">
+          <button
+            onClick={handleTogglePin}
+            className={`p-1.5 rounded-lg transition cursor-pointer ${
+              alwaysOnTop
+                ? "text-sky-400 bg-sky-500/15"
+                : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/80"
+            }`}
+            title={alwaysOnTop ? "取消置顶" : "窗口置顶"}
+          >
+            {alwaysOnTop ? <Pin className="w-3.5 h-3.5" /> : <PinOff className="w-3.5 h-3.5" />}
+          </button>
+          <button
+            onClick={handleToggleMiniMode}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800/80 transition cursor-pointer"
+            title="迷你悬浮窗模式"
+          >
+            <Minimize2 className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={() => appWindow.minimize()}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800/80 transition cursor-pointer"
+            title="最小化"
+          >
+            <Minus className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={() => appWindow.hide()}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-300 hover:bg-rose-500/20 transition cursor-pointer"
+            title="隐藏至系统托盘"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
 
-      <p className="text-center text-[11px] text-slate-400 mt-auto">
-        快捷键：Ctrl+Alt+M 静音 · Ctrl+Alt+S 推流 · 关闭窗口最小化至托盘
-      </p>
+      {/* Main Content */}
+      <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-3">
+        {/* Control Hero Bar + Real-time Waveform */}
+        <div className="rounded-2xl bg-gradient-to-br from-slate-900 to-slate-900/70 border border-slate-800 p-3.5 flex flex-col gap-3 shadow-lg shadow-black/20">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span
+                  className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                    !isRunning
+                      ? "bg-slate-600"
+                      : status?.muted
+                        ? "bg-amber-400"
+                        : "bg-emerald-400 animate-pulse"
+                  }`}
+                />
+                <span className="text-sm font-semibold text-slate-100 truncate">
+                  {isRunning
+                    ? status?.muted
+                      ? `已静音 · ${totalClients} 台在线`
+                      : `推流中 · ${totalClients} 台在线`
+                    : "准备就绪"}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400 mt-0.5 truncate">
+                {isRunning
+                  ? `${status?.bitrateKbps.toFixed(1)} kbps · E2EE ${status?.roomFingerprint}`
+                  : "Opus 低延迟 / 无损 PCM · 端到端加密"}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {isRunning && (
+                <button
+                  onClick={handleToggleMute}
+                  className={`p-2 rounded-xl border transition cursor-pointer ${
+                    status?.muted
+                      ? "bg-amber-500/20 border-amber-500/50 text-amber-300"
+                      : "bg-slate-950/70 border-slate-700/80 text-slate-300 hover:bg-slate-800"
+                  }`}
+                  title="静音 / 恢复声音 (Ctrl+Alt+M)"
+                >
+                  {status?.muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                </button>
+              )}
+              <button
+                onClick={handleToggleStream}
+                disabled={busy || (health !== null && !health.hasOutputDevice)}
+                className={`px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-1.5 transition cursor-pointer disabled:opacity-40 ${
+                  isRunning
+                    ? "bg-rose-500/90 hover:bg-rose-500 text-white"
+                    : "bg-gradient-to-r from-blue-600 to-cyan-500 hover:from-blue-500 hover:to-cyan-400 text-white shadow-md shadow-blue-500/25"
+                }`}
+                title="全局快捷键: Ctrl+Alt+S"
+              >
+                {isRunning ? <Square className="w-3.5 h-3.5 fill-current" /> : <Play className="w-3.5 h-3.5 fill-current" />}
+                {isRunning ? "停止推流" : "开始推流"}
+              </button>
+            </div>
+          </div>
+
+          <div className="rounded-xl bg-slate-950/70 border border-slate-800/80 px-3 py-1.5">
+            <WaveformCanvas
+              bars={waveform}
+              active={isRunning}
+              muted={status?.muted ?? false}
+            />
+          </div>
+        </div>
+
+        {/* Missing Audio Device Guidance */}
+        {health && !health.hasOutputDevice && (
+          <div className="rounded-xl bg-amber-500/15 border border-amber-500/40 p-3 text-xs text-amber-200 flex flex-col gap-2">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+              <span>{health.virtualDriverHint}</span>
+            </div>
+            <button
+              onClick={() => openUrl(health.virtualDriverUrl)}
+              className="self-start px-3 py-1.5 rounded-lg bg-amber-500 text-slate-950 font-medium hover:bg-amber-400 transition cursor-pointer"
+            >
+              前往下载轻量虚拟声卡 (VB-Cable)
+            </button>
+          </div>
+        )}
+
+        {errorMsg && (
+          <div className="rounded-xl bg-rose-500/15 border border-rose-500/40 px-3 py-2 text-xs text-rose-200">
+            {errorMsg}
+          </div>
+        )}
+
+        {/* Collapsible QR Pairing Card */}
+        <div className="rounded-2xl bg-slate-900/90 border border-slate-800 overflow-hidden">
+          <button
+            onClick={() => {
+              const next = !qrExpanded;
+              setQrExpanded(next);
+              localStorage.setItem("as_qr_expanded", String(next));
+            }}
+            className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs hover:bg-slate-800/50 transition cursor-pointer"
+          >
+            <span className="flex items-center gap-2 text-slate-200 font-medium min-w-0">
+              <QrCode className="w-4 h-4 text-sky-400 shrink-0" />
+              <span className="truncate">扫码配对 · {activeIp}:{port}</span>
+            </span>
+            <span className="flex items-center gap-1.5 text-[11px] text-slate-400 shrink-0">
+              {qrExpanded ? "收起" : "展开"}
+              {qrExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            </span>
+          </button>
+
+          {qrExpanded && (
+            <div className="px-3.5 pb-3.5 pt-1 flex gap-3.5 items-center border-t border-slate-800/70">
+              <div className="bg-white p-2 rounded-xl shrink-0 shadow-inner">
+                <QRCodeSVG value={pairUri} size={112} level="M" />
+              </div>
+              <div className="flex-1 min-w-0 flex flex-col gap-1.5 text-xs">
+                <div className="flex items-center gap-1.5 text-slate-300">
+                  <Wifi className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  {status && status.lanInterfaces.length > 1 ? (
+                    <select
+                      value={activeIp}
+                      onChange={(e) => setSelectedLanIp(e.target.value)}
+                      className="bg-slate-800 border border-slate-700 rounded-md px-1.5 py-0.5 text-[11px] text-slate-100 max-w-full truncate"
+                    >
+                      {status.lanInterfaces.map((ifc) => (
+                        <option key={ifc.ip} value={ifc.ip}>
+                          {ifc.ip}:{port} ({ifc.name})
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <span className="font-mono text-[11px] truncate">
+                      {activeIp}:{port}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5 text-slate-400 text-[11px]">
+                  <Usb className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                  <span>
+                    {isRunning
+                      ? status?.adbEnabled
+                        ? "USB 自动隧道已就绪"
+                        : "未检测到 ADB"
+                      : "插线自动建立 ADB 隧道"}
+                  </span>
+                </div>
+
+                {isRunning && (
+                  <div className="flex items-center gap-1.5 text-emerald-300 text-[11px]">
+                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                    <span className="font-mono truncate">
+                      Key {status?.roomFingerprint}
+                    </span>
+                  </div>
+                )}
+
+                {status?.relayEnabled && (
+                  <div className="flex items-center gap-1.5 text-violet-300 text-[11px]">
+                    <Globe className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      {status.relayConnected
+                        ? status.p2pClients > 0
+                          ? `中继在线 · P2P直连 ${status.p2pClients} 台`
+                          : `中继在线 (${status.roomId})`
+                        : "中继重连中..."}
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Connected Clients List with Connection Quality */}
+        {isRunning && status && status.clients && status.clients.length > 0 && (
+          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3 flex flex-col gap-1.5">
+            <div className="text-[11px] font-medium text-slate-400 flex items-center gap-1.5">
+              <Smartphone className="w-3.5 h-3.5 text-emerald-400" />
+              已连接设备 ({status.clients.length})
+            </div>
+            {status.clients.map((c) => {
+              const qColor =
+                c.quality === "good"
+                  ? "bg-emerald-400"
+                  : c.quality === "fair"
+                    ? "bg-amber-400"
+                    : "bg-rose-400";
+              const qLabel =
+                c.quality === "good" ? "良好" : c.quality === "fair" ? "一般" : "较弱";
+              return (
+                <div
+                  key={c.id}
+                  className="flex items-center justify-between gap-2 bg-slate-950/80 border border-slate-800/80 rounded-xl px-2.5 py-1.5 text-xs"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className={`w-2 h-2 rounded-full shrink-0 ${qColor}`} title={`连接质量: ${qLabel}`} />
+                      <span className="text-slate-100 truncate font-medium">{c.deviceName}</span>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 shrink-0">
+                        {qLabel}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-slate-400 truncate mt-0.5">
+                      {c.channel} · 抖动 {c.jitterMs}ms · 丢包 {c.lostPackets} · {c.addr}
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => handleKickClient(c.id)}
+                    className="p-1 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 transition cursor-pointer"
+                    title="断开该设备"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Audio Source Section */}
+        <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3.5 flex flex-col gap-2.5">
+          <div className="flex items-center justify-between">
+            <div className="flex gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800">
+              <button
+                disabled={isRunning}
+                onClick={() => setSourceMode("system")}
+                className={`px-2.5 py-1 rounded-lg text-xs flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 ${
+                  sourceMode === "system" ? "bg-slate-800 text-white font-medium" : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Speaker className="w-3.5 h-3.5" /> 系统全局
+              </button>
+              <button
+                disabled={isRunning}
+                onClick={() => setSourceMode("app")}
+                className={`px-2.5 py-1 rounded-lg text-xs flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 ${
+                  sourceMode === "app" ? "bg-slate-800 text-white font-medium" : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <AppWindow className="w-3.5 h-3.5" /> 单应用采集
+              </button>
+            </div>
+
+            <button
+              onClick={refreshAudioMeta}
+              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition cursor-pointer"
+              title="刷新设备与应用列表"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {sourceMode === "system" ? (
+            <select
+              disabled={isRunning}
+              value={selectedDevice === null ? "" : String(selectedDevice)}
+              onChange={(e) => setSelectedDevice(e.target.value === "" ? null : Number(e.target.value))}
+              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-100 disabled:opacity-50"
+            >
+              <option value="">跟随 Windows 默认输出设备（热插拔自动跟随）</option>
+              {devices.map((d) => (
+                <option key={d.index} value={d.index}>
+                  {d.isDefault ? "★ " : ""}
+                  {d.name} ({d.sampleRate} Hz)
+                </option>
+              ))}
+            </select>
+          ) : apps.length > 0 ? (
+            <select
+              disabled={isRunning}
+              value={selectedPid === null ? "" : String(selectedPid)}
+              onChange={(e) => setSelectedPid(Number(e.target.value))}
+              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-100 disabled:opacity-50"
+            >
+              {apps.map((a) => (
+                <option key={a.pid} value={a.pid}>
+                  {a.isActive ? "[播放中] " : "[空闲] "}
+                  {a.name} (PID {a.pid})
+                </option>
+              ))}
+            </select>
+          ) : (
+            <div className="text-xs text-slate-400 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2">
+              未发现活跃音频应用，请先播放声音后点右上角刷新。
+            </div>
+          )}
+        </div>
+
+        {/* Quality Preset & Local Options */}
+        <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3.5 flex flex-col gap-2.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-slate-300 font-medium">Opus 默认音质预设</span>
+            <label className="flex items-center gap-1.5 text-slate-400 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={isRunning}
+                checked={enableAdb}
+                onChange={(e) => setEnableAdb(e.target.checked)}
+                className="accent-blue-500"
+              />
+              自动 USB 隧道
+            </label>
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            {PRESETS.map((p) => (
+              <button
+                key={p.id}
+                disabled={isRunning}
+                onClick={() => setPreset(p.id)}
+                className={`rounded-xl border px-2.5 py-2 text-left transition cursor-pointer disabled:opacity-50 ${
+                  preset === p.id
+                    ? "bg-blue-500/15 border-blue-500 text-blue-200"
+                    : "bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700"
+                }`}
+              >
+                <div className="text-xs font-medium">{p.label}</div>
+                <div className="text-[10px] opacity-75">{p.desc}</div>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Daily Automation Options */}
+        <div className="rounded-2xl bg-slate-900/90 border border-slate-800 px-3.5 py-2.5 flex items-center justify-between text-xs text-slate-300">
+          <label className="flex items-center gap-1.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={autoBoot}
+              onChange={(e) => handleToggleAutoBoot(e.target.checked)}
+              className="accent-blue-500"
+            />
+            开机自启
+          </label>
+          <label className="flex items-center gap-1.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={autoStartStream}
+              onChange={(e) => {
+                const v = e.target.checked;
+                setAutoStartStream(v);
+                localStorage.setItem("as_autostream", String(v));
+              }}
+              className="accent-blue-500"
+            />
+            打开软件自动推流
+          </label>
+        </div>
+
+        {/* Public Relay Collapsible Section */}
+        <div className="rounded-2xl bg-slate-900/90 border border-slate-800 overflow-hidden">
+          <button
+            onClick={() => setShowRelay((v) => !v)}
+            className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs font-medium text-slate-300 hover:bg-slate-800/60 transition cursor-pointer"
+          >
+            <span className="flex items-center gap-1.5">
+              <Globe className="w-3.5 h-3.5 text-violet-400" />
+              公网中继与高级端口设置（选填）
+            </span>
+            {showRelay ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+          </button>
+
+          {showRelay && (
+            <div className="px-3.5 pb-3.5 pt-1 flex flex-col gap-2 text-xs border-t border-slate-800/80">
+              <div className="grid grid-cols-3 gap-2">
+                <div className="col-span-2">
+                  <label className="text-[10px] text-slate-400 block mb-1">中继 WSS 地址</label>
+                  <input
+                    disabled={isRunning}
+                    value={relayUrl}
+                    onChange={(e) => setRelayUrl(e.target.value)}
+                    placeholder="wss://relay.example.com/ws"
+                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] text-slate-400 block mb-1">本地端口</label>
+                  <input
+                    disabled={isRunning}
+                    type="number"
+                    value={port}
+                    onChange={(e) => setPort(Number(e.target.value) || 19000)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-[10px] text-slate-400 block mb-1">房间号</label>
+                  <div className="flex gap-1">
+                    <input
+                      disabled={isRunning}
+                      value={roomId}
+                      onChange={(e) => setRoomId(e.target.value)}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-100 disabled:opacity-50"
+                    />
+                    <button
+                      disabled={isRunning}
+                      onClick={() => setRoomId(randomRoomCode())}
+                      className="px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer disabled:opacity-50"
+                      title="随机房间号"
+                    >
+                      🎲
+                    </button>
+                  </div>
+                </div>
+                <div>
+                  <label className="text-[10px] text-slate-400 block mb-1">Access Key</label>
+                  <input
+                    disabled={isRunning}
+                    type="password"
+                    value={relayKey}
+                    onChange={(e) => setRelayKey(e.target.value)}
+                    placeholder="中继访问密钥"
+                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <p className="text-center text-[10px] text-slate-500 mt-auto pt-1">
+          AudioShare v{versionLabel} · Ctrl+Alt+M 静音 · Ctrl+Alt+S 推流 · 右键托盘快速切换音源
+        </p>
+      </div>
     </div>
   );
 }

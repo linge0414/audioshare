@@ -10,6 +10,12 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Shader
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
@@ -50,6 +56,7 @@ class AudioShareService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var mediaSession: MediaSession? = null
     private var lastConfig: ConnectionConfig? = null
+    private val lockScreenArt: Bitmap by lazy { createLockScreenArtwork() }
     private var noisyReceiverRegistered = false
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallbackRegistered = false
@@ -216,6 +223,38 @@ class AudioShareService : Service() {
         nm.notify(NOTIFICATION_ID, buildNotification(text, paused))
     }
 
+    private fun createLockScreenArtwork(): Bitmap {
+        val size = 256
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                0f, 0f, size.toFloat(), size.toFloat(),
+                0xFF2563EB.toInt(), 0xFF06B6D4.toInt(),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRoundRect(0f, 0f, size.toFloat(), size.toFloat(), 48f, 48f, bgPaint)
+        val wavePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFFFFFFFF.toInt()
+            style = Paint.Style.STROKE
+            strokeWidth = 14f
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        val path = Path().apply {
+            moveTo(42f, 128f)
+            lineTo(74f, 128f)
+            lineTo(94f, 74f)
+            lineTo(128f, 182f)
+            lineTo(162f, 92f)
+            lineTo(182f, 128f)
+            lineTo(214f, 128f)
+        }
+        canvas.drawPath(path, wavePaint)
+        return bmp
+    }
+
     private fun requestTileRefresh() {
         runCatching {
             TileService.requestListeningState(
@@ -223,6 +262,7 @@ class AudioShareService : Service() {
                 ComponentName(this, AudioShareTileService::class.java)
             )
         }
+        AudioShareWidgetProvider.updateAllWidgets(this)
     }
 
     private fun registerNoisyReceiver() {
@@ -340,10 +380,14 @@ class AudioShareService : Service() {
             .setState(stateCode, PlaybackState.PLAYBACK_POSITION_UNKNOWN, if (isPlaying) 1f else 0f)
             .build()
         session.setPlaybackState(state)
+        val subtitle = AudioShareService.activeSubtitle.ifBlank { "PC 无线音频" }
         session.setMetadata(
             MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, title)
-                .putString(MediaMetadata.METADATA_KEY_ARTIST, "PC 无线音频")
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, subtitle)
+                .putString(MediaMetadata.METADATA_KEY_ALBUM, "AudioShare E2EE")
+                .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, subtitle)
+                .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, lockScreenArt)
                 .build()
         )
     }

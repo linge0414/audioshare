@@ -144,6 +144,10 @@ class AudioReceiverEngine(private val context: Context) {
 
     private val _stats = MutableStateFlow(StreamStats())
     val stats: StateFlow<StreamStats> = _stats.asStateFlow()
+    private val _spectrumLevels = MutableStateFlow(FloatArray(20))
+    val spectrumLevels: StateFlow<FloatArray> = _spectrumLevels.asStateFlow()
+    @Volatile private var lastSpectrumUpdateMs = 0L
+    private val spectrumWork = FloatArray(20)
 
     private var workerJob: Job? = null
     private var statsJob: Job? = null
@@ -326,6 +330,7 @@ class AudioReceiverEngine(private val context: Context) {
             NativeCore.destroySession(h)
         }
         pausedByFocus.set(false)
+        _spectrumLevels.value = FloatArray(20)
         _stats.value = _stats.value.copy(
             running = false,
             connected = false,
@@ -445,6 +450,37 @@ class AudioReceiverEngine(private val context: Context) {
         synchronized(audioLock) {
             audioTrack?.let { runCatching { it.setVolume(gain.coerceIn(0f, 1f)) } }
         }
+    }
+
+    private fun updateSpectrumFromPcm16(pcm: ByteArray) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastSpectrumUpdateMs < 55L) return
+        lastSpectrumUpdateMs = now
+        val numSamples = pcm.size / 2
+        if (numSamples < 20) return
+        val step = numSamples / 20
+        val out = FloatArray(20)
+        for (band in 0 until 20) {
+            var sumSq = 0.0
+            val start = band * step
+            val end = (start + step).coerceAtMost(numSamples)
+            var s = start
+            while (s < end) {
+                val bi = s * 2
+                val lo = pcm[bi].toInt() and 0xFF
+                val hi = pcm[bi + 1].toInt()
+                val v = ((hi shl 8) or lo) / 32768.0
+                sumSq += v * v
+                s++
+            }
+            val rms = kotlin.math.sqrt(sumSq / (end - start).coerceAtLeast(1)).toFloat()
+            val level = if (isMuted) 0f else (rms * 3.4f).coerceIn(0f, 1f)
+            val prev = spectrumWork[band]
+            val smoothed = if (level > prev) level else (prev * 0.72f).coerceAtLeast(level)
+            spectrumWork[band] = smoothed
+            out[band] = smoothed
+        }
+        _spectrumLevels.value = out
     }
 
     private fun applySoftwareGainPcm16(pcm: ByteArray, gain: Float) {
@@ -1061,6 +1097,7 @@ class AudioReceiverEngine(private val context: Context) {
                     if (softGain > 1.001f) {
                         applySoftwareGainPcm16(pcm, softGain)
                     }
+                    updateSpectrumFromPcm16(pcm)
                     var offset = 0
                     while (offset < pcm.size && isGenActive(myGen) && !pausedByFocus.get() && !Thread.currentThread().isInterrupted) {
                         val written = synchronized(audioLock) {
@@ -1117,11 +1154,12 @@ class AudioReceiverEngine(private val context: Context) {
                 while (isGenActive(myGen) && !controlSocket.isClosed) {
                     val start = android.os.SystemClock.elapsedRealtime()
                     val sent = System.currentTimeMillis()
+                    val curStats = _stats.value
                     val request = JSONObject().apply {
                         put("type", "heartbeat")
                         put("client_time_ms", sent)
-                        put("lost_packets", 0)
-                        put("jitter_ms", 0)
+                        put("lost_packets", curStats.packetsLost)
+                        put("jitter_ms", curStats.jitterMs.toInt().coerceAtLeast(0))
                     }
                     controlWriter.write(request.toString() + "\n")
                     controlWriter.flush()

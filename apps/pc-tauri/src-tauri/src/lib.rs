@@ -7,7 +7,7 @@ use audioshare_win_audio::{
 };
 use engine::{list_lan_interfaces, ActiveSession, HostStatusSnapshot, StartStreamConfig};
 use serde::Serialize;
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, State, WindowEvent};
 use tokio::sync::Mutex;
@@ -135,6 +135,15 @@ async fn toggle_mute(state: State<'_, AppState>) -> Result<bool, String> {
 }
 
 #[tauri::command]
+async fn get_waveform(state: State<'_, AppState>) -> Result<Vec<u8>, String> {
+    let guard = state.session.lock().await;
+    match guard.as_ref() {
+        Some(sess) => Ok(sess.waveform()),
+        None => Ok(vec![0u8; 20]),
+    }
+}
+
+#[tauri::command]
 async fn get_status(state: State<'_, AppState>) -> Result<HostStatusSnapshot, String> {
     let guard = state.session.lock().await;
     match guard.as_ref() {
@@ -205,6 +214,7 @@ fn set_autostart(enabled: bool) -> Result<bool, String> {
 
 fn idle_snapshot() -> HostStatusSnapshot {
     HostStatusSnapshot {
+        version: env!("CARGO_PKG_VERSION").to_string(),
         running: false,
         muted: false,
         source_desc: "未启动".into(),
@@ -397,13 +407,72 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
+            let src_sys_i =
+                MenuItem::with_id(app, "src:system", "系统全局 (默认设备)", true, None::<&str>)?;
+            let mut src_items: Vec<Box<dyn tauri::menu::IsMenuItem<_>>> = Vec::new();
+            src_items.push(Box::new(src_sys_i));
+            if let Ok(active_apps) = list_active_audio_apps() {
+                for a in active_apps.into_iter().take(6) {
+                    let id = format!("src:app:{}", a.pid);
+                    let label = format!("{} (PID {})", a.name, a.pid);
+                    if let Ok(item) = MenuItem::with_id(app, id, label, true, None::<&str>) {
+                        src_items.push(Box::new(item));
+                    }
+                }
+            }
+            let src_refs: Vec<&dyn tauri::menu::IsMenuItem<_>> =
+                src_items.iter().map(|i| i.as_ref()).collect();
+            let src_menu = Submenu::with_items(app, "切换音频来源", true, &src_refs)?;
+            let sep = PredefinedMenuItem::separator(app)?;
             let quit_i = MenuItem::with_id(app, "quit", "退出 AudioShare", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_i, &mute_i, &toggle_i, &quit_i])?;
+            let menu = Menu::with_items(
+                app,
+                &[&show_i, &mute_i, &toggle_i, &src_menu, &sep, &quit_i],
+            )?;
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("AudioShare - 电脑音频无线分享")
-                .on_menu_event(|app, event| match event.id.as_ref() {
+                .tooltip("AudioShare v0.4.0 - 电脑音频无线分享")
+                .on_menu_event(|app, event| {
+                    let eid = event.id.as_ref();
+                    if eid == "src:system" || eid.starts_with("src:app:") {
+                        let st = app.state::<AppState>();
+                        let sess = st.session.clone();
+                        let last = st.last_config.clone();
+                        let is_sys = eid == "src:system";
+                        let target_pid = eid.strip_prefix("src:app:").and_then(|s| s.parse::<u32>().ok());
+                        tauri::async_runtime::spawn(async move {
+                            let mut cfg = last.lock().await.clone().unwrap_or(StartStreamConfig {
+                                port: 19000,
+                                source_mode: "system".into(),
+                                device_index: None,
+                                target_pid: None,
+                                preset: "balanced".into(),
+                                enable_adb: true,
+                                relay_url: String::new(),
+                                room_id: String::new(),
+                                relay_key: String::new(),
+                            });
+                            if is_sys {
+                                cfg.source_mode = "system".into();
+                                cfg.device_index = None;
+                                cfg.target_pid = None;
+                            } else if let Some(pid) = target_pid {
+                                cfg.source_mode = "app".into();
+                                cfg.target_pid = Some(pid);
+                            }
+                            *last.lock().await = Some(cfg.clone());
+                            let mut guard = sess.lock().await;
+                            if let Some(prev) = guard.take() {
+                                prev.stop();
+                            }
+                            if let Ok(active) = ActiveSession::start(cfg).await {
+                                *guard = Some(active);
+                            }
+                        });
+                        return;
+                    }
+                    match eid {
                     "show" => {
                         if let Some(win) = app.get_webview_window("main") {
                             let _ = win.show();
@@ -449,6 +518,7 @@ pub fn run() {
                         app.exit(0);
                     }
                     _ => {}
+                }
                 })
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
@@ -469,7 +539,6 @@ pub fn run() {
                         }
                     }
                 });
-
             if let Some(icon) = app.default_window_icon() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
@@ -491,6 +560,7 @@ pub fn run() {
             stop_streaming,
             kick_client,
             toggle_mute,
+            get_waveform,
             get_status,
             get_autostart,
             set_autostart

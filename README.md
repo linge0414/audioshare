@@ -2,7 +2,7 @@
 
 将 Windows PC 的系统音频（全局或指定单个应用）**低延迟、端到端加密**地无线传输到 Android 手机收听，专为办公室电脑无蓝牙、无音响或内网隔离环境设计。
 
-当前统一版本：**`v0.3.2`**
+当前统一版本：**`v0.4.0`**
 
 ---
 
@@ -12,9 +12,10 @@
 - **端到端加密（E2EE）**：无需账号，扫码或房间号配对；采用 `Ed25519` 身份、`X25519 + HKDF-SHA256` 密钥协商、`ChaCha20-Poly1305` 逐帧 AEAD 加密（20B Header 作为 AAD）；中继服务只转发密文，全程无法解密音频。
 - **低延迟与无损个性化调优**：支持纯 Rust `rusty-opus`（5/10/20ms 帧长、32～320 kbps、可选 FEC/PLC）与 **PCM16LE 无损直传（1536 kbps）**，缓冲延迟可调 `10ms ~ 3000ms`；配合静音 DTX 抑制、自适应 Jitter Buffer 与 ±300 ppm 时钟漂移补偿。
 - **办公室实用体验**：
-  - **PC 端（Tauri v2）**：系统托盘常驻、单实例保护、开机自启与打开自动推流、二维码配对、在线客户端管理与踢出、单应用独立采集（Process Loopback）、默认输出设备热插拔自动跟随、无声卡虚拟驱动引导。
+  - **PC 端（Tauri v2）**：自定义无边框标题栏、现代化深色界面、实时 20 段音频波形、可折叠二维码、每台手机连接质量（抖动/丢包状态）、迷你置顶悬浮窗、系统托盘动态切换音源、单实例保护、开机自启与打开自动推流、单应用独立采集（Process Loopback）、默认输出设备热插拔自动跟随。
   - **PC 全局快捷键**：`Ctrl+Alt+M` 一键静音/恢复（不断连、零流量），`Ctrl+Alt+S` 开始/停止推流。
-  - **Android 端（Kotlin + Compose + Rust `.so`）**：6 个可编辑/删除场景模式 + 自定义场景、竖屏扫码、耳机断开自动静音防外放（`ACTION_AUDIO_BECOMING_NOISY`）、通知栏媒体卡片与下拉快捷磁贴（Quick Settings Tile）、音频焦点自动恢复与可选「允许与其他应用混音」、0%～200% 软件增益（含软限幅防爆音）、多台 PC 历史配对记录、R8 瘦身正式签名。
+  - **Android 端（Kotlin + Compose + Rust `.so`）**：统一矢量场景图标（兼容旧 Emoji）、动态音频频谱、独立接收增益（0%～200%）与手机媒体音量双滑块、浅色/深色/跟随系统 + 4 套主题色、独立「统计与详情」页（近 60 秒缓冲与抖动趋势折线图）、桌面快捷小组件与下拉快捷磁贴、优化锁屏媒体卡片、竖屏扫码、耳机断开自动静音防外放、音频焦点自动恢复与混音模式、多台 PC 历史配对记录、R8 瘦身正式签名。
+- **GitHub Actions CI / 自动发版**：`push`/`PR` 自动跑跨平台测试与构建检查，推送 `v*` tag 自动打包 Windows、Linux 中继、Android APK 并生成 `SHA256SUMS.txt` 发布 Release。
 - **轻量自建中继**：单二进制 `audioshare-relay-server`（Axum WebSocket），`control` / `audio` 双通道分离防阻塞，`Access Key` 鉴权，1-to-N 密文扇出。
 
 ---
@@ -58,7 +59,7 @@ pnpm install
 pnpm tauri build
 ```
 
-产物位于 `target/release/bundle/nsis/AudioShare_0.3.2_x64-setup.exe` 与 `target/release/audioshare-pc-tauri.exe`。
+产物位于 `target/release/bundle/nsis/AudioShare_0.4.0_x64-setup.exe` 与 `target/release/audioshare-pc-tauri.exe`。
 
 ### 4. 构建 Android 端
 
@@ -88,7 +89,7 @@ AUDIOSHARE_ACCESS_KEY="your-secret-key" ./audioshare-relay-server --bind 0.0.0.0
 
 ```text
 audioshare/
-├── Cargo.toml                  # Rust Workspace 配置（统一版本 0.3.2）
+├── Cargo.toml                  # Rust Workspace 配置（统一版本 0.4.0）
 ├── docs/
 │   └── ARCHITECTURE.md         # 架构与协议设计文档
 ├── crates/

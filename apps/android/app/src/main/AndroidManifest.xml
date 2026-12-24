@@ -52,5 +52,17 @@
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
         </service>
+
+        <receiver
+            android:name=".audio.AudioShareWidgetProvider"
+            android:exported="true"
+            android:label="AudioShare 快捷控制">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/audioshare_widget_info" />
+        </receiver>
     </application>
 </manifest>

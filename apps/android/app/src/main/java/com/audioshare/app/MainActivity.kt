@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -16,13 +17,26 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -68,6 +82,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -264,8 +280,67 @@ private val BUILT_IN_SCENES = listOf(
     ),
 )
 
-private val SCENE_EMOJI_OPTIONS = listOf("🎧", "🎮", "💿", "☕", "📚", "🛏️", "🚀", "🎙️", "💻", "🎵", "🎬")
+private val SCENE_EMOJI_OPTIONS = listOf("music", "video", "game", "hifi", "globe", "usb", "headphones", "coffee")
 private val QUICK_JITTER_MS = listOf(10, 40, 200, 800, 1500, 3000)
+
+enum class ThemeMode(val label: String) {
+    SYSTEM("跟随系统"),
+    LIGHT("浅色"),
+    DARK("深色"),
+}
+
+enum class AccentPreset(val label: String, val primary: Color, val secondary: Color, val containerLight: Color, val containerDark: Color) {
+    BLUE("蓝青", Color(0xFF2563EB), Color(0xFF06B6D4), Color(0xFFDBEAFE), Color(0xFF1E3A5F)),
+    EMERALD("翡翠", Color(0xFF059669), Color(0xFF10B981), Color(0xFFD1FAE5), Color(0xFF064E3B)),
+    INDIGO("靛紫", Color(0xFF6366F1), Color(0xFF8B5CF6), Color(0xFFE0E7FF), Color(0xFF312E81)),
+    AMBER("琥珀", Color(0xFFD97706), Color(0xFFF59E0B), Color(0xFFFEF3C7), Color(0xFF78350F)),
+}
+
+private fun buildAudioShareColorScheme(dark: Boolean, accent: AccentPreset): ColorScheme {
+    return if (dark) {
+        darkColorScheme(
+            primary = accent.secondary,
+            secondary = accent.primary,
+            primaryContainer = accent.containerDark,
+            onPrimaryContainer = Color(0xFFF1F5F9),
+            surface = Color(0xFF0B1120),
+            surfaceVariant = Color(0xFF162032),
+            background = Color(0xFF0B1120),
+        )
+    } else {
+        lightColorScheme(
+            primary = accent.primary,
+            secondary = accent.secondary,
+            primaryContainer = accent.containerLight,
+            onPrimaryContainer = Color(0xFF0F172A),
+            surface = Color(0xFFF8FAFC),
+            surfaceVariant = Color(0xFFE2E8F0),
+            background = Color(0xFFF8FAFC),
+        )
+    }
+}
+
+private fun sceneIconRes(badge: String): Int = when (badge) {
+    "music", "🎵" -> R.drawable.ic_scene_music
+    "video", "🎬" -> R.drawable.ic_scene_video
+    "game", "🎮" -> R.drawable.ic_scene_game
+    "hifi", "💿" -> R.drawable.ic_scene_hifi
+    "globe", "🌐" -> R.drawable.ic_scene_globe
+    "usb", "🔌" -> R.drawable.ic_scene_usb
+    "coffee", "☕" -> R.drawable.ic_scene_coffee
+    else -> R.drawable.ic_scene_headphones
+}
+
+private fun sceneBadgeLabel(badge: String): String = when (badge) {
+    "music", "🎵" -> "音乐"
+    "video", "🎬" -> "影音"
+    "game", "🎮" -> "游戏"
+    "hifi", "💿" -> "无损"
+    "globe", "🌐" -> "公网"
+    "usb", "🔌" -> "USB"
+    "coffee", "☕" -> "休闲"
+    else -> "耳机"
+}
 
 private fun describeJitterMs(ms: Int): String = when {
     ms <= 20 -> "极速跟手（游戏/音画同步）"
@@ -373,6 +448,12 @@ class MainActivity : ComponentActivity() {
         val savedRoomId = prefs.getString("room_id", "") ?: ""
         val savedRelayKey = prefs.getString("relay_key", "") ?: ""
         val savedAllowMix = prefs.getBoolean("allow_mix_audio", false)
+        val savedThemeMode = runCatching {
+            ThemeMode.valueOf(prefs.getString("theme_mode", ThemeMode.SYSTEM.name) ?: ThemeMode.SYSTEM.name)
+        }.getOrDefault(ThemeMode.SYSTEM)
+        val savedAccent = runCatching {
+            AccentPreset.valueOf(prefs.getString("accent_preset", AccentPreset.BLUE.name) ?: AccentPreset.BLUE.name)
+        }.getOrDefault(AccentPreset.BLUE)
         val savedPairedPcs = loadPairedPcs(
             prefs.getString("paired_pcs_json", null),
             savedLanHost,
@@ -398,10 +479,19 @@ class MainActivity : ComponentActivity() {
         bindService(intent, connection, Context.BIND_AUTO_CREATE)
 
         setContent {
-            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+            var themeMode by remember { mutableStateOf(savedThemeMode) }
+            var accentPreset by remember { mutableStateOf(savedAccent) }
+            val useDark = when (themeMode) {
+                ThemeMode.SYSTEM -> isSystemInDarkTheme()
+                ThemeMode.LIGHT -> false
+                ThemeMode.DARK -> true
+            }
+            MaterialTheme(colorScheme = buildAudioShareColorScheme(useDark, accentPreset)) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     val boundService by serviceBound.collectAsState()
                     val stats by (boundService?.engine?.stats ?: MutableStateFlow(StreamStats()))
+                        .collectAsState()
+                    val spectrum by (boundService?.engine?.spectrumLevels ?: MutableStateFlow(FloatArray(20)))
                         .collectAsState()
 
                     AudioShareHomeScreen(
@@ -414,7 +504,19 @@ class MainActivity : ComponentActivity() {
                         initialPairedPcs = savedPairedPcs,
                         initialScenes = savedScenes,
                         initialSceneId = savedSceneId,
+                        themeMode = themeMode,
+                        accentPreset = accentPreset,
+                        onThemeModeChange = { next ->
+                            themeMode = next
+                            prefs.edit().putString("theme_mode", next.name).apply()
+                        },
+                        onAccentChange = { next ->
+                            accentPreset = next
+                            prefs.edit().putString("accent_preset", next.name).apply()
+                        },
                         stats = stats,
+                        spectrum = spectrum,
+                        appVersion = BuildConfig.VERSION_NAME,
                         coreVersion = remember { NativeCore.safeCoreVersion() },
                         onSavePairedPcs = { list ->
                             prefs.edit()
@@ -498,7 +600,13 @@ private fun AudioShareHomeScreen(
     initialPairedPcs: List<PairedPcProfile>,
     initialScenes: List<SceneItem>,
     initialSceneId: String?,
+    themeMode: ThemeMode,
+    accentPreset: AccentPreset,
+    onThemeModeChange: (ThemeMode) -> Unit,
+    onAccentChange: (AccentPreset) -> Unit,
     stats: StreamStats,
+    spectrum: FloatArray,
+    appVersion: String,
     coreVersion: String,
     onSavePairedPcs: (List<PairedPcProfile>) -> Unit,
     onSaveScenes: (List<SceneItem>) -> Unit,
@@ -534,11 +642,27 @@ private fun AudioShareHomeScreen(
     var pairedPcs by remember { mutableStateOf(initialPairedPcs) }
     var showPcSwitcher by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
-    var showDiagnostics by remember { mutableStateOf(false) }
+    var activeTab by remember { mutableIntStateOf(0) } // 0 = 首页, 1 = 统计
+    val bufferHistory = remember { mutableStateListOf<Float>() }
+    val jitterHistory = remember { mutableStateListOf<Float>() }
     var editingScene by remember { mutableStateOf<SceneItem?>(null) }
     var showAddScene by remember { mutableStateOf(false) }
     var sceneActionTarget by remember { mutableStateOf<SceneItem?>(null) }
     val ctx = LocalContext.current
+    val audioMgr = remember { ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    val maxMediaVol = remember { audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
+    var mediaVolume by remember {
+        mutableFloatStateOf(audioMgr.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxMediaVol)
+    }
+
+    LaunchedEffect(stats.packetsReceived, stats.connected, stats.bufferedMs, stats.jitterMs) {
+        if (stats.connected) {
+            bufferHistory.add(stats.bufferedMs.toFloat())
+            jitterHistory.add(stats.jitterMs)
+            while (bufferHistory.size > 60) bufferHistory.removeAt(0)
+            while (jitterHistory.size > 60) jitterHistory.removeAt(0)
+        }
+    }
 
     fun recordCurrentPc(nameOverride: String = "") {
         val cleanLan = lanHost.trim()
@@ -705,6 +829,34 @@ private fun AudioShareHomeScreen(
                 )
             }
 
+            // Streamlined Tab Switch: 首页 / 统计
+            TabRow(
+                selectedTabIndex = activeTab,
+                containerColor = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.clip(RoundedCornerShape(14.dp)),
+            ) {
+                Tab(
+                    selected = activeTab == 0,
+                    onClick = { activeTab = 0 },
+                    text = { Text("首页", fontWeight = if (activeTab == 0) FontWeight.SemiBold else FontWeight.Normal) }
+                )
+                Tab(
+                    selected = activeTab == 1,
+                    onClick = { activeTab = 1 },
+                    text = { Text("统计与详情", fontWeight = if (activeTab == 1) FontWeight.SemiBold else FontWeight.Normal) }
+                )
+            }
+
+            if (activeTab == 1) {
+                StatsDetailPage(
+                    stats = stats,
+                    bufferHistory = bufferHistory,
+                    jitterHistory = jitterHistory,
+                    appVersion = appVersion,
+                    coreVersion = coreVersion,
+                )
+            } else {
+
             // Hero Connection Card
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -774,11 +926,11 @@ private fun AudioShareHomeScreen(
 
                     Text(
                         text = if (stats.connected) {
-                            "${selectedScene.badge} ${selectedScene.title}  ·  ${"%.0f".format(stats.bitrateKbps)} kbps\n播放缓冲  ${stats.bufferedMs} / ${stats.targetMs} ms"
+                            "${selectedScene.title}  ·  ${"%.0f".format(stats.bitrateKbps)} kbps  ·  缓冲 ${stats.bufferedMs}/${stats.targetMs} ms"
                         } else if (stats.running) {
                             stats.statusText
                         } else {
-                            "当前场景：${selectedScene.badge} ${selectedScene.title}（${selectedScene.tuning.shortLabel()}）"
+                            "当前场景：${selectedScene.title}（${selectedScene.tuning.shortLabel()}）"
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = if (stats.connected) {
@@ -788,6 +940,20 @@ private fun AudioShareHomeScreen(
                         },
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
+                    )
+
+                    // Live 20-band Audio Spectrum Visualizer
+                    AudioSpectrumCanvas(
+                        levels = spectrum,
+                        active = stats.connected && !stats.pausedByFocus && !stats.muted,
+                        primaryColor = accentPreset.primary,
+                        secondaryColor = accentPreset.secondary,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.45f))
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
                     )
 
                     if (stats.pausedByFocus && stats.running) {
@@ -903,46 +1069,75 @@ private fun AudioShareHomeScreen(
                 )
             }
 
-            // Volume Control Card
+            // Dual Independent Volume Control Card
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)),
             ) {
-                Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = when {
-                                stats.muted -> "接收音量 · 已静音"
-                                stats.volume > 1.01f -> "接收音量 · ${(stats.volume * 100).roundToInt()}%（增强）"
-                                else -> "接收音量 · ${(stats.volume * 100).roundToInt()}%"
-                            },
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Medium,
+                Column(
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = when {
+                                    stats.muted -> "独立接收增益 · 已静音"
+                                    stats.volume > 1.01f -> "独立接收增益 · ${(stats.volume * 100).roundToInt()}%（增强）"
+                                    else -> "独立接收增益 · ${(stats.volume * 100).roundToInt()}%"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            TextButton(onClick = onToggleMute) {
+                                Text(if (stats.muted) "恢复" else "静音")
+                            }
+                        }
+                        Slider(
+                            value = stats.volume.coerceIn(0f, 2f),
+                            onValueChange = onVolumeChange,
+                            valueRange = 0f..2f
                         )
-                        TextButton(onClick = onToggleMute) {
-                            Text(if (stats.muted) "恢复" else "静音")
+                        if (stats.volume > 1.01f) {
+                            Text(
+                                text = "已开启软件增益与软限幅防爆音（最高 200%）",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
                         }
                     }
-                    Slider(
-                        value = stats.volume.coerceIn(0f, 2f),
-                        onValueChange = onVolumeChange,
-                        valueRange = 0f..2f
-                    )
-                    if (stats.volume > 1.01f) {
-                        Text(
-                            text = "已开启软件增益与软限幅防爆音（最高 200%）",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
+
+                    Column {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "手机媒体音量 · ${(mediaVolume * 100).roundToInt()}%",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Slider(
+                            value = mediaVolume,
+                            onValueChange = { v ->
+                                mediaVolume = v
+                                val target = (v * maxMediaVol).roundToInt().coerceIn(0, maxMediaVol)
+                                runCatching { audioMgr.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0) }
+                            },
+                            valueRange = 0f..1f
                         )
                     }
                 }
             }
 
-            // Subtle Footer Diagnostics Trigger
+            // Subtle Footer Version Trigger
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.Center,
@@ -950,18 +1145,19 @@ private fun AudioShareHomeScreen(
             ) {
                 Text(
                     text = if (stats.connected && stats.encrypted) {
-                        "E2EE 已加密 · 点击查看详情"
+                        "AudioShare v$appVersion · E2EE 已加密"
                     } else {
-                        "AudioShare · 点击查看连接详情"
+                        "AudioShare v$appVersion · 点击切换至统计页"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable { showDiagnostics = true }
+                        .clickable { activeTab = 1 }
                         .padding(horizontal = 12.dp, vertical = 6.dp)
                 )
             }
+            } // end Home tab
         }
     }
 
@@ -1002,7 +1198,20 @@ private fun AudioShareHomeScreen(
     sceneActionTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { sceneActionTarget = null },
-            title = { Text("${target.badge} ${target.title}") },
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        painter = painterResource(sceneIconRes(target.badge)),
+                        contentDescription = target.title,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text(target.title)
+                }
+            },
             text = { Text(target.subtitle()) },
             confirmButton = {
                 TextButton(
@@ -1110,6 +1319,45 @@ private fun AudioShareHomeScreen(
                         singleLine = true,
                         modifier = Modifier.weight(1f)
                     )
+                }
+
+                Text("外观主题", style = MaterialTheme.typography.titleSmall)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ThemeMode.entries.forEach { m ->
+                        FilterChip(
+                            selected = themeMode == m,
+                            onClick = { onThemeModeChange(m) },
+                            label = { Text(m.label) }
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AccentPreset.entries.forEach { a ->
+                        FilterChip(
+                            selected = accentPreset == a,
+                            onClick = { onAccentChange(a) },
+                            label = {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .clip(CircleShape)
+                                            .background(a.primary)
+                                    )
+                                    Text(a.label)
+                                }
+                            }
+                        )
+                    }
                 }
 
                 Row(
@@ -1285,39 +1533,8 @@ private fun AudioShareHomeScreen(
         )
     }
 
-    // Optional Diagnostics Dialog
-    if (showDiagnostics) {
-        AlertDialog(
-            onDismissRequest = { showDiagnostics = false },
-            title = { Text("连接详情") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("状态: ${stats.statusText}", style = MaterialTheme.typography.bodySmall)
-                    Text("通道: ${stats.activeChannel}", style = MaterialTheme.typography.bodySmall)
-                    Text(
-                        "加密: ${if (stats.encrypted) "E2EE (${stats.keyFingerprint})" else "未加密"}",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                    Text("码率: ${"%.1f".format(stats.bitrateKbps)} kbps", style = MaterialTheme.typography.bodySmall)
-                    Text("缓冲: ${stats.bufferedMs} / ${stats.targetMs} ms", style = MaterialTheme.typography.bodySmall)
-                    Text("抖动: ${"%.1f".format(stats.jitterMs)} ms", style = MaterialTheme.typography.bodySmall)
-                    Text("收包: ${stats.packetsReceived}", style = MaterialTheme.typography.bodySmall)
-                    Text(
-                        "丢包 / 迟到 / 溢出: ${stats.packetsLost} / ${stats.lateDropped} / ${stats.overflowDropped}\n播放欠载: ${stats.playbackUnderruns} 次 | 解密 / 解码错误: ${stats.decryptErrors} / ${stats.decodeErrors}",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                    Text("时钟漂移: ${stats.driftPpm} ppm", style = MaterialTheme.typography.bodySmall)
-                    Spacer(Modifier.height(4.dp))
-                    Text(coreVersion, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showDiagnostics = false }) {
-                    Text("关闭")
-                }
-            }
-        )
-    }
+    // Long-press dialog title replaced below
+    // Advanced diagnostics moved to dedicated StatsDetailPage tab.
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1374,11 +1591,23 @@ private fun SceneEditorBottomSheet(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                SCENE_EMOJI_OPTIONS.forEach { emoji ->
+                SCENE_EMOJI_OPTIONS.forEach { key ->
                     FilterChip(
-                        selected = badge == emoji,
-                        onClick = { badge = emoji },
-                        label = { Text(emoji, fontSize = 18.sp) }
+                        selected = sceneIconRes(badge) == sceneIconRes(key),
+                        onClick = { badge = key },
+                        label = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    painter = painterResource(sceneIconRes(key)),
+                                    contentDescription = sceneBadgeLabel(key),
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(sceneBadgeLabel(key), style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
                     )
                 }
             }
@@ -1554,6 +1783,163 @@ private fun SceneEditorBottomSheet(
     }
 }
 
+@Composable
+private fun AudioSpectrumCanvas(
+    levels: FloatArray,
+    active: Boolean,
+    primaryColor: Color,
+    secondaryColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val count = levels.size.coerceAtLeast(1)
+        val gap = 4.dp.toPx()
+        val barWidth = ((size.width - gap * (count - 1)) / count).coerceAtLeast(2f)
+        val brush = if (active) {
+            Brush.verticalGradient(listOf(secondaryColor, primaryColor))
+        } else {
+            Brush.verticalGradient(listOf(Color.Gray.copy(alpha = 0.25f), Color.Gray.copy(alpha = 0.15f)))
+        }
+        for (i in 0 until count) {
+            val v = if (active) levels[i].coerceIn(0.08f, 1f) else 0.1f
+            val bh = (size.height * v).coerceAtLeast(4f)
+            val x = i * (barWidth + gap)
+            val y = (size.height - bh) / 2f
+            drawRoundRect(
+                brush = brush,
+                topLeft = Offset(x, y),
+                size = Size(barWidth, bh),
+                cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun TrendLineChart(
+    values: List<Float>,
+    lineColor: Color,
+    label: String,
+    unit: String,
+) {
+    val latest = values.lastOrNull() ?: 0f
+    val maxVal = (values.maxOrNull() ?: 10f).coerceAtLeast(10f)
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(label, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
+                Text(
+                    text = "${"%.1f".format(latest)} $unit",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = lineColor,
+                )
+            }
+            Canvas(modifier = Modifier.fillMaxWidth().height(72.dp)) {
+                if (values.size < 2) {
+                    drawLine(
+                        color = lineColor.copy(alpha = 0.3f),
+                        start = Offset(0f, size.height / 2f),
+                        end = Offset(size.width, size.height / 2f),
+                        strokeWidth = 2.dp.toPx(),
+                    )
+                    return@Canvas
+                }
+                val path = Path()
+                val stepX = size.width / (values.size - 1).coerceAtLeast(1)
+                values.forEachIndexed { idx, v ->
+                    val x = idx * stepX
+                    val y = size.height - ((v / maxVal).coerceIn(0f, 1f) * (size.height - 6f)) - 3f
+                    if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                drawPath(
+                    path = path,
+                    color = lineColor,
+                    style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatsDetailPage(
+    stats: StreamStats,
+    bufferHistory: List<Float>,
+    jitterHistory: List<Float>,
+    appVersion: String,
+    coreVersion: String,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("连接与安全", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text("状态：${stats.statusText}", style = MaterialTheme.typography.bodySmall)
+                Text("通道：${stats.activeChannel}", style = MaterialTheme.typography.bodySmall)
+                Text(
+                    "加密：${if (stats.encrypted) "E2EE (${stats.keyFingerprint})" else "未加密"}",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    "码率：${"%.1f".format(stats.bitrateKbps)} kbps  ·  时钟漂移：${stats.driftPpm} ppm",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+
+        TrendLineChart(
+            values = bufferHistory,
+            lineColor = MaterialTheme.colorScheme.primary,
+            label = "播放缓冲趋势（近 60 秒）",
+            unit = "ms",
+        )
+
+        TrendLineChart(
+            values = jitterHistory,
+            lineColor = MaterialTheme.colorScheme.secondary,
+            label = "网络抖动趋势（近 60 秒）",
+            unit = "ms",
+        )
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("数据包与异常统计", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text("累计收包：${stats.packetsReceived}", style = MaterialTheme.typography.bodySmall)
+                Text(
+                    "丢包 / 迟到 / 溢出：${stats.packetsLost} / ${stats.lateDropped} / ${stats.overflowDropped}",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    "播放欠载：${stats.playbackUnderruns} 次  ·  PLC 补偿：${stats.plcFrames}",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    "解密 / 解码错误：${stats.decryptErrors} / ${stats.decodeErrors}",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+
+        Text(
+            text = "AudioShare Android v$appVersion\n$coreVersion",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+        )
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SceneCard(
@@ -1578,9 +1964,9 @@ private fun SceneCard(
         },
         colors = CardDefaults.cardColors(
             containerColor = if (selected) {
-                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
             } else {
-                MaterialTheme.colorScheme.surface
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
             }
         )
     ) {
@@ -1588,9 +1974,26 @@ private fun SceneCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Text(text = scene.badge, fontSize = 22.sp)
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (selected) {
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceVariant
+                },
+                modifier = Modifier.size(34.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        painter = painterResource(sceneIconRes(scene.badge)),
+                        contentDescription = scene.title,
+                        tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
+            }
             Text(
                 text = scene.title,
                 style = MaterialTheme.typography.titleSmall,
@@ -1602,7 +2005,8 @@ private fun SceneCard(
                 text = scene.subtitle(),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
