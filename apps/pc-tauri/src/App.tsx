@@ -283,7 +283,7 @@ export default function App() {
       setCheckingUpdate(true);
       if (manual) setUpdateStatus("正在检查更新...");
       const endpoint = updateUrl.trim() || DEFAULT_UPDATE_URL;
-      const currentVer = status?.version || "0.4.1";
+      const currentVer = status?.version || "0.4.2";
       try {
         const resp = await fetch(endpoint, {
           headers: { Accept: "application/vnd.github+json" },
