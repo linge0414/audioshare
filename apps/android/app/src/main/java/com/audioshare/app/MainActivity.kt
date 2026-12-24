@@ -94,6 +94,8 @@ import com.audioshare.app.update.DEFAULT_UPDATE_URL
 import com.audioshare.app.update.UpdateCheckResult
 import com.audioshare.app.update.UpdateChecker
 import com.audioshare.app.update.UpdateInfo
+import com.audioshare.app.discovery.DiscoveredPc
+import com.audioshare.app.discovery.LanDiscovery
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -667,6 +669,9 @@ private fun AudioShareHomeScreen(
     var allowMixAudio by remember { mutableStateOf(initialAllowMix) }
     var pairedPcs by remember { mutableStateOf(initialPairedPcs) }
     var showPcSwitcher by remember { mutableStateOf(false) }
+    var showLanDiscovery by remember { mutableStateOf(false) }
+    var discoveringLan by remember { mutableStateOf(false) }
+    var discoveredPcs by remember { mutableStateOf<List<DiscoveredPc>>(emptyList()) }
     var showSettings by remember { mutableStateOf(false) }
     var activeTab by remember { mutableIntStateOf(0) } // 0 = 首页, 1 = 统计
     val bufferHistory = remember { mutableStateListOf<Float>() }
@@ -745,6 +750,16 @@ private fun AudioShareHomeScreen(
     LaunchedEffect(Unit) {
         delay(2200)
         triggerUpdateCheck(manual = false)
+    }
+
+    fun triggerLanDiscovery() {
+        if (discoveringLan) return
+        discoveringLan = true
+        showLanDiscovery = true
+        coroutineScope.launch {
+            discoveredPcs = LanDiscovery.discover()
+            discoveringLan = false
+        }
     }
 
     fun buildConfig(scene: SceneItem): ConnectionConfig = ConnectionConfig(
@@ -828,7 +843,13 @@ private fun AudioShareHomeScreen(
                             fontWeight = FontWeight.Bold, maxLines = 1)
                     }
                     @Composable fun Actions() {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(
+                                onClick = { triggerLanDiscovery() },
+                                enabled = !stats.running,
+                            ) {
+                                Text("发现")
+                            }
                             FilledTonalButton(
                                 onClick = {
                                     val opts = ScanOptions().apply {
@@ -1033,7 +1054,7 @@ private fun AudioShareHomeScreen(
 
                     Text(
                         text = if (stats.connected) {
-                            "${selectedScene.title}  ·  ${"%.0f".format(stats.bitrateKbps)} kbps  ·  缓冲 ${stats.bufferedMs}/${stats.targetMs} ms"
+                            "${selectedScene.title}  ·  ${"%.0f".format(stats.bitrateKbps)} kbps\n缓冲 ${stats.bufferedMs} / ${stats.targetMs} ms"
                         } else if (stats.running) {
                             stats.statusText
                         } else {
@@ -1586,6 +1607,91 @@ private fun AudioShareHomeScreen(
                 }
             }
         }
+    }
+
+    // LAN Auto-Discovery Dialog (Zero-QR connect on same Wi-Fi)
+    if (showLanDiscovery) {
+        AlertDialog(
+            onDismissRequest = { showLanDiscovery = false },
+            title = { Text("局域网发现电脑") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (discoveringLan) {
+                        Text(
+                            "正在扫描局域网内正在推流的 AudioShare PC...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else if (discoveredPcs.isEmpty()) {
+                        Text(
+                            "未发现局域网内的 PC。请确认电脑端已点击「开始推流」，且与手机在同一路由器的 Wi-Fi 下。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        discoveredPcs.forEach { pc ->
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        lanHost = pc.ip
+                                        portText = pc.port.toString()
+                                        relayUrl = ""
+                                        roomId = ""
+                                        relayKey = ""
+                                        recordCurrentPc(pc.hostName)
+                                        onConnect(
+                                            ConnectionConfig(
+                                                lanHost = pc.ip,
+                                                port = pc.port,
+                                                relayUrl = "",
+                                                roomId = "",
+                                                relayKey = "",
+                                                mode = TransportMode.WIFI_UDP,
+                                                preset = selectedScene.preset,
+                                                tuning = selectedScene.tuning,
+                                                allowMixWithOtherApps = allowMixAudio,
+                                            ),
+                                            selectedScene.id,
+                                        )
+                                        showLanDiscovery = false
+                                        Toast.makeText(ctx, "正在连接 ${pc.hostName}...", Toast.LENGTH_SHORT).show()
+                                    },
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                                shape = RoundedCornerShape(12.dp),
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Text(
+                                        text = pc.hostName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = "${pc.ip}:${pc.port}" + if (pc.fingerprint.isNotBlank()) " · Key ${pc.fingerprint}" else "",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !discoveringLan,
+                    onClick = { triggerLanDiscovery() }
+                ) {
+                    Text(if (discoveringLan) "扫描中..." else "重新扫描")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLanDiscovery = false }) {
+                    Text("关闭")
+                }
+            }
+        )
     }
 
     // Saved / Paired PC History Switcher
@@ -2162,7 +2268,7 @@ private fun SceneCard(
                 text = scene.subtitle(),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
         }

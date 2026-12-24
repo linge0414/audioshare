@@ -444,6 +444,7 @@ pub fn run() {
         return;
     }
 
+    #[allow(deprecated)] // rustls ring provider is intentionally selected for minimal binary size
     let _ = rustls::crypto::ring::default_provider().install_default();
     tracing_subscriber::fmt()
         .with_env_filter(

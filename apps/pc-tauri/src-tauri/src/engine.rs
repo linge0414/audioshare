@@ -182,8 +182,8 @@ impl ActiveSession {
         let (capture_init_tx, capture_init_rx) =
             std::sync::mpsc::sync_channel::<Result<String, String>>(1);
         let (capture_cmd_tx, capture_cmd_rx) = std::sync::mpsc::sync_channel::<CaptureCommand>(8);
-        let mut cap_source_mode = cfg.source_mode.clone();
-        let mut cap_device_index = cfg.device_index;
+        let cap_source_mode = cfg.source_mode.clone();
+        let cap_device_index = cfg.device_index;
         let cap_target_pid = cfg.target_pid;
         let shared_source_desc = Arc::new(std::sync::Mutex::new(String::new()));
         let cap_source_desc = shared_source_desc.clone();
@@ -246,10 +246,8 @@ impl ActiveSession {
                                         if let Ok(mut d) = cap_source_desc.lock() {
                                             *d = new_desc.clone();
                                         }
-                                        cap_source_mode = source_mode;
-                                        cap_device_index = device_index;
                                         follow_default =
-                                            cap_source_mode == "system" && cap_device_index.is_none();
+                                            source_mode == "system" && device_index.is_none();
                                         current_default = if follow_default {
                                             audioshare_win_audio::check_audio_health()
                                                 .default_device_name
@@ -266,8 +264,6 @@ impl ActiveSession {
                                             if let Ok(mut d) = cap_source_desc.lock() {
                                                 *d = desc;
                                             }
-                                            cap_source_mode = "system".into();
-                                            cap_device_index = None;
                                             follow_default = true;
                                             current_default =
                                                 audioshare_win_audio::check_audio_health()
@@ -354,6 +350,8 @@ impl ActiveSession {
 
         // Background UDP demuxer: handles STUN responses + P2P hole-punch PING/PONG on shared socket.
         spawn_udp_demux_task(state.clone(), shutdown_rx.clone());
+        // Lightweight LAN UDP auto-discovery responder & beacon (port 19002, zero secrets).
+        spawn_lan_discovery_task(cfg.port, state.clone(), shutdown_rx.clone());
 
         let adb = if cfg.enable_adb {
             Some(spawn_adb_reverse_watcher(cfg.port))
@@ -1390,4 +1388,65 @@ async fn register_and_punch_p2p(
         token_hex: audioshare_p2p::encode_token_hex(&token),
         candidates,
     }
+}
+
+const DISCOVERY_PORT: u16 = 19002;
+const DISCOVERY_BEACON_PREFIX: &str = "ASDISC1\n";
+const DISCOVERY_PROBE: &[u8] = b"ASDISCQ";
+
+fn spawn_lan_discovery_task(
+    stream_port: u16,
+    state: Arc<SharedHostState>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let Ok(sock) = UdpSocket::bind(format!("0.0.0.0:{DISCOVERY_PORT}")).await else {
+            return;
+        };
+        let _ = sock.set_broadcast(true);
+        let bcast_addr: SocketAddr = format!("255.255.255.255:{DISCOVERY_PORT}")
+            .parse()
+            .expect("valid broadcast addr");
+        let host_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-PC".into());
+        let mut ticker = tokio::time::interval(Duration::from_secs(2));
+        let mut buf = [0u8; 512];
+
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() { break; }
+                }
+                _ = ticker.tick() => {
+                    let preset = state.preset_name.read().await.clone();
+                    let payload = serde_json::json!({
+                        "host_name": host_name,
+                        "port": stream_port,
+                        "preset": preset,
+                        "fingerprint": state.room_key.fingerprint(),
+                    });
+                    let mut pkt = Vec::with_capacity(128);
+                    pkt.extend_from_slice(DISCOVERY_BEACON_PREFIX.as_bytes());
+                    pkt.extend_from_slice(payload.to_string().as_bytes());
+                    let _ = sock.send_to(&pkt, bcast_addr).await;
+                }
+                recv = sock.recv_from(&mut buf) => {
+                    if let Ok((len, from)) = recv {
+                        if buf[..len].starts_with(DISCOVERY_PROBE) {
+                            let preset = state.preset_name.read().await.clone();
+                            let payload = serde_json::json!({
+                                "host_name": host_name,
+                                "port": stream_port,
+                                "preset": preset,
+                                "fingerprint": state.room_key.fingerprint(),
+                            });
+                            let mut pkt = Vec::with_capacity(128);
+                            pkt.extend_from_slice(DISCOVERY_BEACON_PREFIX.as_bytes());
+                            pkt.extend_from_slice(payload.to_string().as_bytes());
+                            let _ = sock.send_to(&pkt, from).await;
+                        }
+                    }
+                }
+            }
+        }
+    });
 }

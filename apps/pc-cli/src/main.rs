@@ -118,6 +118,7 @@ pub(crate) struct HostState {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[allow(deprecated)] // rustls ring provider is intentionally selected for minimal binary size
     let _ = rustls::crypto::ring::default_provider().install_default();
     tracing_subscriber::fmt()
         .with_env_filter(

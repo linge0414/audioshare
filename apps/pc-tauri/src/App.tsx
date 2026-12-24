@@ -246,6 +246,7 @@ export default function App() {
     () => localStorage.getItem("as_update_url") || ""
   );
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [showUpdateNotes, setShowUpdateNotes] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const autoCheckedUpdateRef = useRef(false);
@@ -285,7 +286,7 @@ export default function App() {
       setCheckingUpdate(true);
       if (manual) setUpdateStatus("正在检查更新...");
       const endpoint = updateUrl.trim() || DEFAULT_UPDATE_URL;
-      const currentVer = status?.version || "0.5.0";
+      const currentVer = status?.version || "0.6.0";
       try {
         const resp = await fetch(endpoint, {
           headers: { Accept: "application/vnd.github+json" },
@@ -774,6 +775,14 @@ export default function App() {
               </div>
             </div>
             <div className="flex items-center gap-1 shrink-0">
+              {updateInfo.notes && (
+                <button
+                  onClick={() => setShowUpdateNotes(true)}
+                  className="px-2 py-1 rounded-lg bg-sky-500/20 text-sky-200 hover:bg-sky-500/30 transition cursor-pointer"
+                >
+                  详情
+                </button>
+              )}
               <button
                 onClick={() => openUrl(updateInfo.downloadUrl || updateInfo.htmlUrl)}
                 className="px-2.5 py-1 rounded-lg bg-sky-500 text-slate-950 font-medium hover:bg-sky-400 transition cursor-pointer"
@@ -784,12 +793,52 @@ export default function App() {
                 onClick={() => {
                   localStorage.setItem("as_ignored_update_ver", updateInfo.latestVersion);
                   setUpdateInfo(null);
+                  setShowUpdateNotes(false);
                 }}
                 className="p-1 rounded-lg text-sky-300/80 hover:bg-sky-500/20 cursor-pointer"
                 title="忽略此版本"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
+            </div>
+          </div>
+        )}
+
+        {/* Full Changelog Modal */}
+        {showUpdateNotes && updateInfo && (
+          <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-700 p-4 shadow-2xl flex flex-col gap-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-100">
+                    发现新版本 v{updateInfo.latestVersion}
+                  </h2>
+                  <p className="text-[11px] text-slate-400">{updateInfo.name}</p>
+                </div>
+                <button
+                  onClick={() => setShowUpdateNotes(false)}
+                  className="p-1 rounded-lg text-slate-400 hover:bg-slate-800 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap text-[11px] leading-relaxed text-slate-200 bg-slate-950/90 border border-slate-800 rounded-xl p-3 font-sans">
+                {updateInfo.notes || "暂无详细更新说明。"}
+              </pre>
+              <div className="flex justify-end gap-2">
+                <button
+                  onClick={() => setShowUpdateNotes(false)}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-200 text-xs hover:bg-slate-700 cursor-pointer"
+                >
+                  关闭
+                </button>
+                <button
+                  onClick={() => openUrl(updateInfo.downloadUrl || updateInfo.htmlUrl)}
+                  className="px-3 py-1.5 rounded-lg bg-sky-500 text-slate-950 text-xs font-medium hover:bg-sky-400 cursor-pointer"
+                >
+                  前往下载
+                </button>
+              </div>
             </div>
           </div>
         )}
