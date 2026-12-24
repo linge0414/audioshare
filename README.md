@@ -1,122 +1,95 @@
 # AudioShare
 
-将 Windows PC 的系统音频（全局或指定单个应用）**低延迟、端到端加密**地无线传输到 Android 手机收听，专为办公室电脑无蓝牙、无音响或内网隔离环境设计。
+[![CI](https://github.com/linge0414/audioshare/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/linge0414/audioshare/actions/workflows/ci.yml)
+[![MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[下载与版本记录](https://github.com/linge0414/audioshare/releases) · [自建中继](apps/relay-server/README.md) · [架构与协议](docs/ARCHITECTURE.md) · [构建与发布](docs/RELEASE.md)
 
-当前统一版本：**`v0.4.1`**
+**让 Android 手机播放 Windows 电脑的声音。** 可以收听整个系统，也可以只采集一个应用。耳机连在手机上时，电脑无需蓝牙。局域网和 USB 直连都不需要账号或公网服务器。
 
----
+## 第一次收听
 
-## 核心特性
+1. 在 [Releases](https://github.com/linge0414/audioshare/releases) 中选择同一版本的 Windows 程序和 Android APK。若尚无发布附件，按下方说明从源码构建。
+2. 电脑和手机接入同一局域网。在电脑端选择「系统全局」或「单应用采集」，确认二维码旁的地址属于手机可访问的网卡，点击「开始推流」。
+3. 在手机端点「扫码」，扫描电脑显示的二维码，选择「办公听歌」并开始收听。首次连接请允许相机和通知权限。
+4. 在电脑上播放音频。手机显示「正在收听」后，可在统计页查看实际通道、码率、抖动和播放欠载。
 
-- **多通道自动选路与 P2P 打洞**：按 `USB (adb reverse TCP) → Wi-Fi 局域网 (UDP) → 公网中继 (WSS 443)` 自动探测连接，公网模式下自动尝试 STUN + UDP 打洞直连，断线自动快速重连，回到办公室连上 Wi-Fi 时经非侵入式探测后自动回切局域网。
-- **端到端加密（E2EE）**：无需账号，扫码或房间号配对；采用 `Ed25519` 身份、`X25519 + HKDF-SHA256` 密钥协商、`ChaCha20-Poly1305` 逐帧 AEAD 加密（20B Header 作为 AAD）；中继服务只转发密文，全程无法解密音频。
-- **低延迟与无损个性化调优**：支持纯 Rust `rusty-opus`（5/10/20ms 帧长、32～320 kbps、可选 FEC/PLC）与 **PCM16LE 无损直传（1536 kbps）**，缓冲延迟可调 `10ms ~ 3000ms`；配合静音 DTX 抑制、自适应 Jitter Buffer 与 ±300 ppm 时钟漂移补偿。
-- **办公室实用体验**：
-  - **PC 端（Tauri v2）**：自定义无边框标题栏、现代化深色界面、实时 20 段音频波形、可折叠二维码、每台手机连接质量（抖动/丢包状态）、迷你置顶悬浮窗、系统托盘动态切换音源、单实例保护、开机自启与打开自动推流、单应用独立采集（Process Loopback）、默认输出设备热插拔自动跟随。
-  - **PC 全局快捷键**：`Ctrl+Alt+M` 一键静音/恢复（不断连、零流量），`Ctrl+Alt+S` 开始/停止推流。
-  - **Android 端（Kotlin + Compose + Rust `.so`）**：统一矢量场景图标（兼容旧 Emoji）、动态音频频谱、独立接收增益（0%～200%）与手机媒体音量双滑块、浅色/深色/跟随系统 + 4 套主题色、独立「统计与详情」页（近 60 秒缓冲与抖动趋势折线图）、桌面快捷小组件与下拉快捷磁贴、优化锁屏媒体卡片、竖屏扫码、耳机断开自动静音防外放、音频焦点自动恢复与混音模式、多台 PC 历史配对记录、R8 瘦身正式签名。
-- **GitHub Actions CI / 自动发版**：`push`/`PR` 自动跑跨平台测试与构建检查，推送 `v*` tag 自动打包 Windows、Linux 中继、Android APK 并生成 `SHA256SUMS.txt` 发布 Release。
-- **轻量自建中继**：单二进制 `audioshare-relay-server`（Axum WebSocket），`control` / `audio` 双通道分离防阻塞，`Access Key` 鉴权，1-to-N 密文扇出。
+> 配对二维码可能包含房间号和中继凭据。请勿把二维码、密钥或未脱敏的连接日志发到公开 Issue。
 
----
+| 需要什么 | 选择 |
+| --- | --- |
+| 安装到 Windows x64 | `AudioShare-Setup.exe` |
+| 直接运行桌面端 | `AudioShare.exe` |
+| 安装到 Android 8.0 及以上 | `audioshare-android.apk` |
+| 脚本推流 | `audioshare-pc-cli.exe`，运行时加 `--help` 查看参数 |
+| 自建中继 | Linux x86_64 使用 `audioshare-relay-server`，Windows 使用同名 `.exe` |
 
-## 架构概览
+下载后可以用 PowerShell 执行 `Get-FileHash .\AudioShare-Setup.exe -Algorithm SHA256`，与同一发布页的 `SHA256SUMS.txt` 核对。
 
-```text
-Windows PC (Rust + Tauri v2)
-  WASAPI / Process Loopback ─► Opus / PCM16LE ─► Silence DTX ─► ChaCha20-Poly1305
-        ├── ① USB: adb reverse TCP
-        ├── ② Wi-Fi LAN: UDP + TCP 控制信令
-        ├── ③ P2P: STUN + UDP 打洞直连
-        └── ④ 公网中继: WSS 443 (1份上行) ─► audioshare-relay-server (N份密文扇出)
-                                                       │
-Android App (Kotlin + Compose + JNI .so)               ▼
-  自动选路 / changeRoute() ─► AEAD 解密 ─► 自适应 Jitter Buffer + PLC + 漂移微调 ─► AudioTrack
-```
+## 选哪条通道？
 
-详细协议帧格式、加密设计与选型说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+| 场景 | 通道 | 设置 |
+| --- | --- | --- |
+| 电脑和手机在一起，想减少网络波动 | USB / TCP | 电脑安装 ADB，手机启用 USB 调试并授权这台电脑，打开自动隧道 |
+| 家里或办公室的同一网络 | Wi-Fi / UDP | 选择正确的局域网 IP，默认使用 19000 端口，TCP 负责控制，UDP 传音频 |
+| 不同网络或访客网络隔离 | WSS 中继 / P2P | 两端使用相同的中继地址、房间号和 Access Key，连接后尝试 UDP 打洞 |
 
----
+自动选路按 USB、局域网、公网的顺序探测。公网模式下即使显示 P2P 直连，中继仍可用于信令。自建服务默认监听 19001，公网部署需要为 WebSocket 配置 TLS 和访问密钥，详见[中继部署说明](apps/relay-server/README.md)。
 
-## 快速开始
+## 日常使用
 
-### 1. 环境要求
-- **Rust**：1.80+（含 `cargo`）
-- **Node.js & pnpm**：Node 20+、`pnpm` 9+（用于构建 `apps/pc-tauri`）
-- **Android 构建**（如需重编 `.so` 与 APK）：Android SDK 35、NDK 27+、JDK 17+、`cargo-ndk` 及目标 `aarch64-linux-android` / `armv7-linux-androideabi` / `x86_64-linux-android`
+- **电脑端**可从托盘切换音源，使用迷你悬浮窗或开启自动推流。`Ctrl+Alt+M` 切换静音，`Ctrl+Alt+S` 开始或停止推流。
+- **手机端**可保存多台电脑，长按场景卡片调整 Opus 码率、帧长和缓冲。支持 PCM16、独立增益、耳机断开自动静音、锁屏控制、快捷磁贴和桌面小组件。
+- **排查卡顿**时先用「办公听歌」作对照。播放缓冲显示当前排队时长和目标值，不能直接当作端到端延迟。若播放欠载持续增加，先增加缓冲，或换 USB 对比。跨网时优先尝试 Opus。
+- **连接不上**时检查是否误选 VPN 或虚拟网卡，确认防火墙允许应用在可信网络通信。USB 模式可用 `adb devices` 检查授权。能连上但无声时，检查电脑采集源、手机媒体音量和耳机断开后的静音状态。
 
-### 2. 运行测试
+## 从源码构建
 
-```bash
-cargo test --workspace
-```
+克隆后从仓库根目录开始。Rust 工作区使用稳定版工具链，依赖版本由 `Cargo.lock` 固定。
 
-### 3. 构建 PC 端（Tauri v2 安装包）
+### Windows 桌面端
 
-```bash
+准备 MSVC C++ 构建工具、WebView2、Rust、Node.js 24 和 pnpm 10。使用 PowerShell 执行：
+
+```powershell
+cargo test --workspace --locked
 cd apps/pc-tauri
-pnpm install
+pnpm install --frozen-lockfile
 pnpm tauri build
 ```
 
-产物位于 `target/release/bundle/nsis/AudioShare_0.4.1_x64-setup.exe` 与 `target/release/audioshare-pc-tauri.exe`。
+安装包位于 `target/release/bundle/nsis/`。开发时运行 `pnpm tauri dev`。
 
-### 4. 构建 Android 端
+### Android
+
+准备 JDK 17、Android SDK 35 和 NDK 27.3.13750724，将 `ANDROID_NDK_HOME` 指向 NDK 目录。以下为 Bash 命令，Windows 可使用 `gradlew.bat`。
 
 ```bash
-# （可选）若修改了 Rust 核心，先重编 JNI .so
-cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o apps/android/app/src/main/jniLibs \
-  build --release -p audioshare-android-ffi
-
-# 构建 APK（若存在 apps/android/keystore.properties 则使用正式签名，否则回退 Debug 签名）
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+cargo install cargo-ndk --version 4.1.2 --locked
+cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o apps/android/app/src/main/jniLibs build --release --locked -p audioshare-android-ffi
 cd apps/android
-./gradlew assembleRelease
+./gradlew assembleDebug
 ```
 
-### 5. 部署自建公网中继
+调试包位于 `apps/android/app/build/outputs/apk/debug/`。调试签名不能覆盖不同签名的正式版。修改 Rust 接收端后需重新构建 JNI 库。
 
-参考 [apps/relay-server/README.md](apps/relay-server/README.md)：
+### 中继与核心测试
 
 ```bash
-AUDIOSHARE_ACCESS_KEY="your-secret-key" ./audioshare-relay-server --bind 0.0.0.0:19001
+cargo test --locked -p audioshare-protocol -p audioshare-crypto -p audioshare-p2p -p audioshare-core -p audioshare-relay-server
+cargo build --locked --release -p audioshare-relay-server
 ```
 
-生产环境推荐使用 Caddy 终结 TLS（`443` 端口反代 `127.0.0.1:19001`），仅放行 `443` / `80` 端口。
+## 代码导航
 
----
+| 目录 | 主要职责 |
+| --- | --- |
+| [pc-tauri](apps/pc-tauri) · [pc-cli](apps/pc-cli) | Windows 桌面界面和命令行推流 |
+| [android](apps/android) · [android-ffi](crates/audioshare-android-ffi) | Compose 界面、播放服务和 JNI |
+| [core](crates/audioshare-core) · [win-audio](crates/audioshare-win-audio) | 采集、编解码、静音抑制、抖动缓冲和漂移补偿 |
+| [protocol](crates/audioshare-protocol) · [crypto](crates/audioshare-crypto) | 音频帧、控制信令、密钥协商与音频载荷加密 |
+| [p2p](crates/audioshare-p2p) · [adb](crates/audioshare-adb) · [relay-server](apps/relay-server) | 打洞、USB 隧道与中继转发 |
 
-## 项目结构
+欢迎提交 [Issue](https://github.com/linge0414/audioshare/issues) 或 PR。反馈连接问题时请附两端版本、实际通道、复现步骤及脱敏后的统计数据。
 
-```text
-audioshare/
-├── Cargo.toml                  # Rust Workspace 配置（统一版本 0.4.1）
-├── docs/
-│   └── ARCHITECTURE.md         # 架构与协议设计文档
-├── crates/
-│   ├── audioshare-protocol/    # 20B 二进制音频帧、控制与 P2P 信令协议
-│   ├── audioshare-crypto/      # Ed25519 / X25519 / HKDF / ChaCha20-Poly1305
-│   ├── audioshare-p2p/         # STUN 客户端与 UDP 打洞控制包
-│   ├── audioshare-core/        # rusty-opus、静音 DTX、Jitter Buffer、漂移补偿
-│   ├── audioshare-win-audio/   # Windows WASAPI Loopback & Process Loopback
-│   ├── audioshare-adb/         # 静默 adb reverse 隧道维护
-│   └── audioshare-android-ffi/ # 零 unsafe Arc 注册表 JNI 桥接层
-└── apps/
-    ├── pc-cli/                 # 命令行推流工具
-    ├── pc-tauri/               # Windows 桌面端 (Tauri v2 + React + TS + Tailwind)
-    ├── relay-server/           # 自建 WebSocket 公网中继服务
-    └── android/                # Android 原生应用 (Kotlin + Jetpack Compose)
-```
-
----
-
-## 安全与签名说明
-
-- **请勿提交签名密钥**：`apps/android/keystore.properties` 与 `*.jks` / `*.keystore` 已加入 `.gitignore`，请自行本地备份。
-- **中继密钥**：不要将真实的 `AUDIOSHARE_ACCESS_KEY` 硬编码进代码或公开仓库。
-- **零信任中继**：所有公网与局域网音频载荷均为端到端 AEAD 密文，中继服务器仅校验 `Access Key` 与转发字节流。
-
----
-
-## License
-
-MIT
+本项目采用 [MIT 许可证](LICENSE)。
