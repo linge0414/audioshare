@@ -17,11 +17,13 @@ import org.json.JSONObject
 import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.update
+import kotlin.math.abs
 import kotlin.math.sqrt
 
 data class MicUplinkState(
     val running: Boolean = false,
     val muted: Boolean = false,
+    val gain: Float = 1.0f,
     val transportLabel: String = "",
     val level: Float = 0f,
     val error: String? = null,
@@ -34,19 +36,20 @@ class MicUplinkEngine {
     private val generation = AtomicLong()
     @Volatile private var worker: Thread? = null
     @Volatile private var muted = false
+    @Volatile private var gain = 1.0f
     @Volatile private var socket: DatagramSocket? = null
     @Volatile private var recorder: AudioRecord? = null
 
     fun fail(message: String) {
         stop()
-        _state.value = MicUplinkState(error = message)
+        _state.value = MicUplinkState(error = message, gain = gain)
     }
 
     fun start(host: String, sender: ((ByteArray) -> String)?, valid: () -> Boolean, ended: () -> Unit) {
         stop()
         val id = generation.incrementAndGet()
         muted = false
-        _state.value = MicUplinkState(running = true)
+        _state.value = MicUplinkState(running = true, gain = gain)
         val thread = Thread({
             var handle = 0L
             var lan: DatagramSocket? = null
@@ -80,7 +83,7 @@ class MicUplinkEngine {
                 lan?.close()
                 if (handle != 0L) NativeCore.destroySession(handle)
                 if (generation.get() == id) {
-                    _state.value = MicUplinkState(error = failure)
+                    _state.value = MicUplinkState(error = failure, gain = gain)
                     ended()
                 }
             }
@@ -158,7 +161,17 @@ class MicUplinkEngine {
                     val silent = muted
                     packet[6] = if (silent) 1 else 0
                     header.putInt(7, seq++)
-                    if (silent) packet.fill(0, 12) else pcm.copyInto(packet, 12)
+                    if (silent) {
+                        packet.fill(0, 12)
+                    } else {
+                        val g = gain
+                        if (g <= 0.001f) {
+                            pcm.fill(0)
+                        } else if (abs(g - 1.0f) >= 0.001f) {
+                            applyGainPcm16(pcm, g)
+                        }
+                        pcm.copyInto(packet, 12)
+                    }
                     if (generation.get() != id) return
                     val label = send(packet)
                     if (++goodFrames >= 50) retries = 0
@@ -187,6 +200,12 @@ class MicUplinkEngine {
         _state.update { it.copy(muted = value, level = if (value) 0f else it.level) }
     }
 
+    fun setGain(value: Float) {
+        val clamped = value.coerceIn(0f, 4f)
+        gain = clamped
+        _state.update { it.copy(gain = clamped) }
+    }
+
     fun stop() {
         generation.incrementAndGet()
         worker?.interrupt()
@@ -194,7 +213,26 @@ class MicUplinkEngine {
         socket = null
         runCatching { recorder?.stop() }
         worker = null
-        _state.value = MicUplinkState()
+        _state.value = MicUplinkState(gain = gain)
+    }
+
+    private fun applyGainPcm16(pcm: ByteArray, gain: Float) {
+        var i = 0
+        val end = pcm.size - 1
+        while (i < end) {
+            val lo = pcm[i].toInt() and 0xFF
+            val hi = pcm[i + 1].toInt()
+            val sample = (hi shl 8) or lo
+            val boosted = (sample * gain).toInt()
+            val limited = when {
+                boosted > 28000 -> (28000 + (boosted - 28000) / 4).coerceAtMost(32767)
+                boosted < -28000 -> (-28000 + (boosted + 28000) / 4).coerceAtLeast(-32768)
+                else -> boosted
+            }
+            pcm[i] = (limited and 0xFF).toByte()
+            pcm[i + 1] = ((limited shr 8) and 0xFF).toByte()
+            i += 2
+        }
     }
 
     private fun computeRms(pcm: ByteArray): Float {

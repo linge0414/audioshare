@@ -147,6 +147,8 @@ class AudioShareService : Service() {
         val prefs = getSharedPreferences("audioshare_prefs", Context.MODE_PRIVATE)
         val savedVol = prefs.getFloat("last_volume", 1.0f)
         engine.setVolume(savedVol)
+        val savedMicGain = prefs.getFloat("mic_gain", 1.0f)
+        mic.setGain(savedMicGain)
         engine.onFocusStateChanged = {
             syncNotificationAndMediaSession()
         }

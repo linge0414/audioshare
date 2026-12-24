@@ -463,6 +463,7 @@ class MainActivity : ComponentActivity() {
         val savedUpdateUrl = prefs.getString("update_url", "") ?: ""
         val savedIgnoredUpdate = prefs.getString("ignored_update_ver", "") ?: ""
         val savedAllowMix = prefs.getBoolean("allow_mix_audio", false)
+        val savedMicGain = prefs.getFloat("mic_gain", 1.0f).coerceIn(0f, 4f)
         val savedLang = runCatching {
             AppLanguage.valueOf(prefs.getString("app_lang", AppLanguage.SYSTEM.name) ?: AppLanguage.SYSTEM.name)
         }.getOrDefault(AppLanguage.SYSTEM)
@@ -509,7 +510,7 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = buildAudioShareColorScheme(useDark, accentPreset)) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     val boundService by serviceBound.collectAsState()
-                    val micState by (boundService?.mic?.state ?: MutableStateFlow(MicUplinkState())).collectAsState()
+                    val micState by (boundService?.mic?.state ?: MutableStateFlow(MicUplinkState(gain = savedMicGain))).collectAsState()
                     val stats by (boundService?.engine?.stats ?: MutableStateFlow(StreamStats()))
                         .collectAsState()
                     val spectrum by (boundService?.engine?.spectrumLevels ?: MutableStateFlow(FloatArray(20)))
@@ -545,6 +546,11 @@ class MainActivity : ComponentActivity() {
                         onStartMic = { host -> boundService?.startMic(host) },
                         onStopMic = { boundService?.stopMic() },
                         onToggleMicMute = { boundService?.mic?.setMuted(!micState.muted) },
+                        onMicGainChange = { g ->
+                            val clamped = g.coerceIn(0f, 4f)
+                            prefs.edit().putFloat("mic_gain", clamped).apply()
+                            boundService?.mic?.setGain(clamped)
+                        },
                         onThemeModeChange = { next ->
                             themeMode = next
                             prefs.edit().putString("theme_mode", next.name).apply()
@@ -652,6 +658,7 @@ private fun AudioShareHomeScreen(
     onStartMic: (String) -> Unit,
     onStopMic: () -> Unit,
     onToggleMicMute: () -> Unit,
+    onMicGainChange: (Float) -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
     onAccentChange: (AccentPreset) -> Unit,
     stats: StreamStats,
@@ -1395,6 +1402,44 @@ private fun AudioShareHomeScreen(
                                     .fillMaxWidth(micState.level.coerceIn(0f, 1f))
                                     .height(6.dp)
                                     .background(MaterialTheme.colorScheme.primary)
+                            )
+                        }
+                    }
+                    Column {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            val micGainPct = (micState.gain * 100).roundToInt()
+                            Text(
+                                text = when {
+                                    micState.gain > 1.01f -> "${strings.micGainLabel} · $micGainPct% (${strings.boostTag})"
+                                    else -> "${strings.micGainLabel} · $micGainPct%"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (micGainPct != 100) {
+                                TextButton(onClick = { onMicGainChange(1.0f) }) {
+                                    Text(strings.reset)
+                                }
+                            }
+                        }
+                        Slider(
+                            value = micState.gain.coerceIn(0f, 4f),
+                            onValueChange = { raw ->
+                                val stepped = ((raw * 10f).roundToInt() / 10f).coerceIn(0f, 4f)
+                                onMicGainChange(stepped)
+                            },
+                            valueRange = 0f..4f,
+                            steps = 39,
+                        )
+                        if (micState.gain > 1.01f) {
+                            Text(
+                                text = strings.micBoostHint,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
                             )
                         }
                     }
