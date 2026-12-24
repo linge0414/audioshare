@@ -1,37 +1,39 @@
 name: Release
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check workspace, desktop and Android versions
+        run: python3 .github/scripts/check-version.py
+
   build-windows:
+    needs: version
     name: Build Windows Desktop & CLI
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 9
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: pnpm
-          cache-dependency-path: apps/pc-tauri/pnpm-lock.yaml
-      - name: Install PC UI dependencies
-        working-directory: apps/pc-tauri
-        run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/ui
       - name: Build Tauri app & NSIS installer
         working-directory: apps/pc-tauri
         run: pnpm tauri build
       - name: Build CLI & Relay (Windows)
-        run: cargo build --release -p audioshare-pc-cli -p audioshare-relay-server
+        run: cargo build --locked --release -p audioshare-pc-cli -p audioshare-relay-server
       - name: Collect Windows artifacts
         shell: pwsh
         run: |
@@ -43,9 +45,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: windows-assets
+          if-no-files-found: error
           path: release-assets/*
 
   build-relay-linux:
+    needs: version
     name: Build Relay Server (Linux musl)
     runs-on: ubuntu-latest
     steps:
@@ -57,7 +61,7 @@ jobs:
       - name: Install musl-tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build static Linux relay binary
-        run: cargo build --release --target x86_64-unknown-linux-musl -p audioshare-relay-server
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl -p audioshare-relay-server
       - name: Collect Linux artifact
         run: |
           mkdir -p release-assets
@@ -65,59 +69,66 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: linux-assets
+          if-no-files-found: error
           path: release-assets/*
 
   build-android:
+    needs: version
     name: Build Android Release APK
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-      - uses: gradle/actions/setup-gradle@v4
-      - name: Restore optional release keystore
+      - uses: ./.github/actions/android
+      - name: Build unsigned APK
+        working-directory: apps/android
+        run: bash gradlew assembleRelease --no-daemon
+      - name: Sign and verify release APK
+        if: github.event_name == 'push'
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASS: ${{ secrets.ANDROID_STORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > apps/android/audioshare-release.jks
-            cat > apps/android/keystore.properties <<EOF
-          storeFile=audioshare-release.jks
-          storePassword=$STORE_PASS
-          keyAlias=$KEY_ALIAS
-          keyPassword=$KEY_PASS
-          EOF
-          fi
-      - name: Assemble Release APK
-        working-directory: apps/android
-        run: ./gradlew assembleRelease --no-daemon
-      - name: Collect Android artifact
-        run: |
+          set -euo pipefail
+          : "${KEYSTORE_B64:?Missing ANDROID_KEYSTORE_BASE64}" "${STORE_PASS:?Missing ANDROID_STORE_PASSWORD}"
+          : "${KEY_ALIAS:?Missing ANDROID_KEY_ALIAS}" "${KEY_PASS:?Missing ANDROID_KEY_PASSWORD}"
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$key"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          apk=apps/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          "$tools/zipalign" -P 16 -f 4 "$apk" "$RUNNER_TEMP/aligned.apk"
           mkdir -p release-assets
-          cp apps/android/app/build/outputs/apk/release/app-release.apk release-assets/audioshare-android.apk
+          "$tools/apksigner" sign --ks "$key" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out release-assets/audioshare-android.apk "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" verify --verbose release-assets/audioshare-android.apk
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
         with:
           name: android-assets
-          path: release-assets/*
+          if-no-files-found: error
+          path: release-assets/audioshare-android.apk
 
   publish-release:
-    name: Publish GitHub Release
-    needs: [build-windows, build-relay-linux, build-android]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    needs: [checks, build-windows, build-relay-linux, build-android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-      - name: Generate SHA256SUMS.txt
+      - name: Verify assets and publish
         working-directory: artifacts
-        run: sha256sum * > SHA256SUMS.txt
-      - uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: artifacts/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          files=(AudioShare.exe AudioShare-Setup.exe audioshare-pc-cli.exe audioshare-relay-server.exe audioshare-relay-server audioshare-android.apk)
+          for file in "${files[@]}"; do test -s "$file"; done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${files[@]}" SHA256SUMS.txt

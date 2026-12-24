@@ -1,0 +1,24 @@
+name: Android build environment
+description: 从当前提交为三种 Android ABI 构建 JNI 库
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '17'
+    - uses: gradle/actions/setup-gradle@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+    - uses: Swatinem/rust-cache@v2
+      with:
+        prefix-key: android
+    - name: Build native libraries
+      shell: bash
+      run: |
+        set -euo pipefail
+        sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.3.13750724"
+        export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
+        cargo install cargo-ndk --version 4.1.2 --locked
+        cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o apps/android/app/src/main/jniLibs build --release --locked -p audioshare-android-ffi

@@ -449,7 +449,7 @@ class MainActivity : ComponentActivity() {
         }
 
         val prefs = getSharedPreferences("audioshare_prefs", Context.MODE_PRIVATE)
-        val savedLanHost = prefs.getString("lan_host", "192.168.0.104") ?: "192.168.0.104"
+        val savedLanHost = prefs.getString("lan_host", "") ?: ""
         val savedPort = prefs.getString("port", "19000") ?: "19000"
         val savedRelayUrl = prefs.getString("relay_url", "") ?: ""
         val savedRoomId = prefs.getString("room_id", "") ?: ""
