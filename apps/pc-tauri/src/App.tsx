@@ -12,6 +12,8 @@ import {
   ChevronUp,
   Globe,
   Maximize2,
+  Mic,
+  MicOff,
   Minimize2,
   Minus,
   Pin,
@@ -29,6 +31,18 @@ import {
   Wifi,
   X,
 } from "lucide-react";
+import { detectDefaultLang, Lang, STRINGS } from "./i18n";
+
+interface MicStatus {
+  running: boolean;
+  port: number;
+  deviceName: string;
+  active: boolean;
+  muted: boolean;
+  level: number;
+  packetsReceived: number;
+  senderAddr: string;
+}
 
 interface AudioHealth {
   hasOutputDevice: boolean;
@@ -251,6 +265,23 @@ export default function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const autoCheckedUpdateRef = useRef(false);
 
+  const [lang, setLang] = useState<Lang>(() => detectDefaultLang());
+  const t = STRINGS[lang];
+  const [micStatus, setMicStatus] = useState<MicStatus>({
+    running: false,
+    port: 19003,
+    deviceName: "",
+    active: false,
+    muted: false,
+    level: 0,
+    packetsReceived: 0,
+    senderAddr: "",
+  });
+  const [micDevice, setMicDevice] = useState<number | null>(() => {
+    const raw = localStorage.getItem("as_mic_device");
+    return raw !== null && raw !== "" ? Number(raw) : null;
+  });
+
   const refreshAudioMeta = useCallback(async () => {
     try {
       const [h, devs, activeApps, st] = await Promise.all([
@@ -286,7 +317,7 @@ export default function App() {
       setCheckingUpdate(true);
       if (manual) setUpdateStatus("正在检查更新...");
       const endpoint = updateUrl.trim() || DEFAULT_UPDATE_URL;
-      const currentVer = status?.version || "0.6.0";
+      const currentVer = status?.version || "0.7.0";
       try {
         const resp = await fetch(endpoint, {
           headers: { Accept: "application/vnd.github+json" },
@@ -398,8 +429,12 @@ export default function App() {
   useEffect(() => {
     const timer = setInterval(async () => {
       try {
-        const st = await invoke<HostStatus>("get_status");
+        const [st, ms] = await Promise.all([
+          invoke<HostStatus>("get_status"),
+          invoke<MicStatus>("get_mic_status"),
+        ]);
         setStatus(st);
+        setMicStatus(ms);
         if (!selectedLanIp && st.lanInterfaces.length > 0) {
           setSelectedLanIp(st.lanInterfaces[0].ip);
         }
@@ -409,6 +444,30 @@ export default function App() {
     }, 1000);
     return () => clearInterval(timer);
   }, [selectedLanIp]);
+
+  const handleToggleMic = async () => {
+    setErrorMsg(null);
+    try {
+      if (micStatus.running) {
+        const ms = await invoke<MicStatus>("stop_mic_receiver");
+        setMicStatus(ms);
+      } else {
+        const ms = await invoke<MicStatus>("start_mic_receiver", {
+          port: 19003,
+          deviceIndex: micDevice,
+        });
+        setMicStatus(ms);
+      }
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  };
+
+  const handleToggleLang = () => {
+    const next: Lang = lang === "zh" ? "en" : "zh";
+    setLang(next);
+    localStorage.setItem("as_lang", next);
+  };
 
   // Smooth ~12fps waveform polling while streaming
   useEffect(() => {
@@ -654,13 +713,20 @@ export default function App() {
 
         <div className="flex items-center gap-1">
           <button
+            onClick={handleToggleLang}
+            className="px-1.5 py-0.5 rounded-lg text-[10px] font-medium text-slate-300 bg-slate-800/80 hover:bg-slate-700/80 border border-slate-700/60 transition cursor-pointer"
+            title="Switch Language / 切换语言"
+          >
+            {lang === "zh" ? "EN" : "中"}
+          </button>
+          <button
             onClick={handleTogglePin}
             className={`p-1.5 rounded-lg transition cursor-pointer ${
               alwaysOnTop
                 ? "text-sky-400 bg-sky-500/15"
                 : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/80"
             }`}
-            title={alwaysOnTop ? "取消置顶" : "窗口置顶"}
+            title={alwaysOnTop ? t.unpin : t.pin}
           >
             {alwaysOnTop ? <Pin className="w-3.5 h-3.5" /> : <PinOff className="w-3.5 h-3.5" />}
           </button>
@@ -707,15 +773,15 @@ export default function App() {
                 <span className="text-sm font-semibold text-slate-100 truncate">
                   {isRunning
                     ? status?.muted
-                      ? `已静音 · ${totalClients} 台在线`
-                      : `推流中 · ${totalClients} 台在线`
-                    : "准备就绪"}
+                      ? t.mutedCount(totalClients)
+                      : t.streaming(totalClients)
+                    : t.ready}
                 </span>
               </div>
               <p className="text-[11px] text-slate-400 mt-0.5 truncate">
                 {isRunning
                   ? `${status?.bitrateKbps.toFixed(1)} kbps · E2EE ${status?.roomFingerprint}`
-                  : "Opus 低延迟 / 无损 PCM · 端到端加密"}
+                  : t.readySub}
               </p>
             </div>
 
@@ -728,7 +794,7 @@ export default function App() {
                       ? "bg-amber-500/20 border-amber-500/50 text-amber-300"
                       : "bg-slate-950/70 border-slate-700/80 text-slate-300 hover:bg-slate-800"
                   }`}
-                  title="静音 / 恢复声音 (Ctrl+Alt+M)"
+                  title={t.muteHint}
                 >
                   {status?.muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
                 </button>
@@ -741,10 +807,10 @@ export default function App() {
                     ? "bg-rose-500/90 hover:bg-rose-500 text-white"
                     : "bg-gradient-to-r from-blue-600 to-cyan-500 hover:from-blue-500 hover:to-cyan-400 text-white shadow-md shadow-blue-500/25"
                 }`}
-                title="全局快捷键: Ctrl+Alt+S"
+                title={t.streamHint}
               >
                 {isRunning ? <Square className="w-3.5 h-3.5 fill-current" /> : <Play className="w-3.5 h-3.5 fill-current" />}
-                {isRunning ? "停止推流" : "开始推流"}
+                {isRunning ? t.stopStream : t.startStream}
               </button>
             </div>
           </div>
@@ -1130,6 +1196,75 @@ export default function App() {
           </label>
         </div>
 
+        {/* Reverse Microphone Card (Phone -> PC) */}
+        <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3.5 flex flex-col gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              {micStatus.running ? (
+                micStatus.muted ? (
+                  <MicOff className="w-4 h-4 text-amber-400 shrink-0" />
+                ) : (
+                  <Mic className="w-4 h-4 text-emerald-400 shrink-0" />
+                )
+              ) : (
+                <Mic className="w-4 h-4 text-slate-400 shrink-0" />
+              )}
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-slate-200 truncate">
+                  {t.reverseMic}
+                </div>
+                <div className="text-[10px] text-slate-400 truncate">
+                  {micStatus.running
+                    ? micStatus.active
+                      ? micStatus.muted
+                        ? t.micMuted
+                        : t.micActive(micStatus.senderAddr, micStatus.packetsReceived)
+                      : t.micListening(micStatus.port)
+                    : t.micOutputDev}
+                </div>
+              </div>
+            </div>
+
+            <button
+              onClick={handleToggleMic}
+              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium shrink-0 transition cursor-pointer ${
+                micStatus.running
+                  ? "bg-rose-500/20 border border-rose-500/50 text-rose-200 hover:bg-rose-500/30"
+                  : "bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+              }`}
+            >
+              {micStatus.running ? t.micStop : t.micStart}
+            </button>
+          </div>
+
+          <select
+            disabled={micStatus.running}
+            value={micDevice === null ? "" : String(micDevice)}
+            onChange={(e) => {
+              const v = e.target.value === "" ? null : Number(e.target.value);
+              setMicDevice(v);
+              localStorage.setItem("as_mic_device", v === null ? "" : String(v));
+            }}
+            className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-100 disabled:opacity-50"
+          >
+            <option value="">{t.micDefaultOut}</option>
+            {devices.map((d) => (
+              <option key={d.index} value={d.index}>
+                {d.name}
+              </option>
+            ))}
+          </select>
+
+          {micStatus.running && (
+            <div className="h-1.5 w-full rounded-full bg-slate-950 overflow-hidden">
+              <div
+                className="h-full bg-gradient-to-r from-emerald-500 to-cyan-400 transition-all duration-100"
+                style={{ width: `${micStatus.muted ? 0 : micStatus.level}%` }}
+              />
+            </div>
+          )}
+        </div>
+
         {/* Public Relay Collapsible Section */}
         <div className="rounded-2xl bg-slate-900/90 border border-slate-800 overflow-hidden">
           <button
@@ -1138,7 +1273,7 @@ export default function App() {
           >
             <span className="flex items-center gap-1.5">
               <Globe className="w-3.5 h-3.5 text-violet-400" />
-              公网中继与高级端口设置（选填）
+              {t.relayAdvanced}
             </span>
             {showRelay ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
           </button>
@@ -1231,13 +1366,13 @@ export default function App() {
         </div>
 
         <div className="flex items-center justify-center gap-2 text-[10px] text-slate-500 mt-auto pt-1">
-          <span>AudioShare v{versionLabel} · Ctrl+Alt+M 静音 · Ctrl+Alt+S 推流</span>
+          <span>{t.footerHotkeys(versionLabel)}</span>
           <button
             onClick={() => checkForUpdates(true)}
             disabled={checkingUpdate}
             className="text-sky-400/90 hover:text-sky-300 underline cursor-pointer disabled:opacity-50"
           >
-            检查更新
+            {t.checkUpdate}
           </button>
         </div>
       </div>

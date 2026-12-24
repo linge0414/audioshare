@@ -2,7 +2,7 @@
 
 **把 Windows 电脑的声音，低延迟、端到端加密地传到 Android 手机收听。**
 
-[![Version](https://img.shields.io/badge/version-v0.6.0-2563eb)](https://github.com/linge0414/audioshare/releases)
+[![Version](https://img.shields.io/badge/version-v0.7.0-2563eb)](https://github.com/linge0414/audioshare/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Android%208%2B-06b6d4)](#快速开始)
 
@@ -46,8 +46,10 @@
 - 播放缓冲延迟支持 **`10 ms ~ 3000 ms`** 自由调节：打游戏追求极速跟手，听无损音乐可以拉大缓冲换取零卡顿。
 - 内置 **静音 DTX 抑制**（无声时自动停发普通音频帧并低频保活，省电省流量）、**自适应 Jitter Buffer** 和 **`±300 ppm` 时钟漂移补偿**，长时间收听不积压延迟、不爆音。
 
-### 3. 免账号配对、局域网发现与端到端加密
+### 3. 免账号配对、局域网发现、反向麦克风与端到端加密
 - 扫码（`audioshare://pair?...`）或同局域网一键「发现」（UDP 19002 广播探测，不含密钥）即可连接，无需注册账号。
+- **反向麦克风（手机 → 电脑）**：支持通过 UDP `19003` 将手机麦克风语音（24 kHz 单声道）实时传回电脑；在电脑端选择 `CABLE Input`（VB-Cable）即可作为虚拟麦克风供会议软件使用。
+- **中 / 英双语国际化**：PC 标题栏与 Android 设置均支持即时切换中文 / English（默认跟随系统）。
 - 使用 `Ed25519` 身份、`X25519 + HKDF-SHA256` 密钥协商和 `ChaCha20-Poly1305` 逐帧 AEAD 加密（20 字节帧头作为 AAD）。
 - PC 端每帧**只编码一次、只加密一次**；多台手机通过公网中继收听时，PC 仅上传 1 份密文，由自建中继 1-to-N 扇出。
 

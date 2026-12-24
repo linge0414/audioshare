@@ -108,6 +108,11 @@ import androidx.compose.ui.unit.sp
 import com.audioshare.app.audio.AudioCodecOption
 import com.audioshare.app.audio.AudioShareService
 import com.audioshare.app.audio.ConnectionConfig
+import com.audioshare.app.audio.MicUplinkEngine
+import com.audioshare.app.audio.MicUplinkState
+import com.audioshare.app.i18n.AppLanguage
+import com.audioshare.app.i18n.UiStrings
+import com.audioshare.app.i18n.resolveStrings
 import com.audioshare.app.audio.QualityPreset
 import com.audioshare.app.audio.StreamStats
 import com.audioshare.app.audio.StreamTuning
@@ -459,6 +464,9 @@ class MainActivity : ComponentActivity() {
         val savedUpdateUrl = prefs.getString("update_url", "") ?: ""
         val savedIgnoredUpdate = prefs.getString("ignored_update_ver", "") ?: ""
         val savedAllowMix = prefs.getBoolean("allow_mix_audio", false)
+        val savedLang = runCatching {
+            AppLanguage.valueOf(prefs.getString("app_lang", AppLanguage.SYSTEM.name) ?: AppLanguage.SYSTEM.name)
+        }.getOrDefault(AppLanguage.SYSTEM)
         val savedThemeMode = runCatching {
             ThemeMode.valueOf(prefs.getString("theme_mode", ThemeMode.SYSTEM.name) ?: ThemeMode.SYSTEM.name)
         }.getOrDefault(ThemeMode.SYSTEM)
@@ -492,6 +500,10 @@ class MainActivity : ComponentActivity() {
         setContent {
             var themeMode by remember { mutableStateOf(savedThemeMode) }
             var accentPreset by remember { mutableStateOf(savedAccent) }
+            var appLang by remember { mutableStateOf(savedLang) }
+            val strings = remember(appLang) { resolveStrings(appLang) }
+            val micEngine = remember { MicUplinkEngine() }
+            val micState by micEngine.state.collectAsState()
             val useDark = when (themeMode) {
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
                 ThemeMode.LIGHT -> false
@@ -525,6 +537,16 @@ class MainActivity : ComponentActivity() {
                         initialSceneId = savedSceneId,
                         themeMode = themeMode,
                         accentPreset = accentPreset,
+                        appLanguage = appLang,
+                        strings = strings,
+                        micState = micState,
+                        onLanguageChange = { next ->
+                            appLang = next
+                            prefs.edit().putString("app_lang", next.name).apply()
+                        },
+                        onStartMic = { host -> micEngine.start(host) },
+                        onStopMic = { micEngine.stop() },
+                        onToggleMicMute = { micEngine.setMuted(!micState.muted) },
                         onThemeModeChange = { next ->
                             themeMode = next
                             prefs.edit().putString("theme_mode", next.name).apply()
@@ -625,6 +647,13 @@ private fun AudioShareHomeScreen(
     initialSceneId: String?,
     themeMode: ThemeMode,
     accentPreset: AccentPreset,
+    appLanguage: AppLanguage,
+    strings: UiStrings,
+    micState: MicUplinkState,
+    onLanguageChange: (AppLanguage) -> Unit,
+    onStartMic: (String) -> Unit,
+    onStopMic: () -> Unit,
+    onToggleMicMute: () -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
     onAccentChange: (AccentPreset) -> Unit,
     stats: StreamStats,
@@ -680,6 +709,15 @@ private fun AudioShareHomeScreen(
     var showAddScene by remember { mutableStateOf(false) }
     var sceneActionTarget by remember { mutableStateOf<SceneItem?>(null) }
     val ctx = LocalContext.current
+    val micPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            onStartMic(lanHost.trim())
+        } else {
+            Toast.makeText(ctx, if (strings.isEnglish) "Microphone permission denied" else "未授予录音权限", Toast.LENGTH_SHORT).show()
+        }
+    }
     val audioMgr = remember { ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     val maxMediaVol = remember { audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
     var mediaVolume by remember {
@@ -848,7 +886,7 @@ private fun AudioShareHomeScreen(
                                 onClick = { triggerLanDiscovery() },
                                 enabled = !stats.running,
                             ) {
-                                Text("发现")
+                                Text(strings.discover)
                             }
                             FilledTonalButton(
                                 onClick = {
@@ -862,10 +900,10 @@ private fun AudioShareHomeScreen(
                                 },
                                 enabled = !stats.running,
                             ) {
-                                Text("扫码")
+                                Text(strings.scan)
                             }
                             OutlinedButton(onClick = { showSettings = true }) {
-                                Text("设置")
+                                Text(strings.settings)
                             }
                         }
                     }
@@ -914,12 +952,12 @@ private fun AudioShareHomeScreen(
                 Tab(
                     selected = activeTab == 0,
                     onClick = { activeTab = 0 },
-                    text = { Text("首页", fontWeight = if (activeTab == 0) FontWeight.SemiBold else FontWeight.Normal) }
+                    text = { Text(strings.tabHome, fontWeight = if (activeTab == 0) FontWeight.SemiBold else FontWeight.Normal) }
                 )
                 Tab(
                     selected = activeTab == 1,
                     onClick = { activeTab = 1 },
-                    text = { Text("统计与详情", fontWeight = if (activeTab == 1) FontWeight.SemiBold else FontWeight.Normal) }
+                    text = { Text(strings.tabStats, fontWeight = if (activeTab == 1) FontWeight.SemiBold else FontWeight.Normal) }
                 )
             }
 
@@ -1027,10 +1065,10 @@ private fun AudioShareHomeScreen(
                             )
                             Text(
                                 text = when {
-                                    stats.pausedByFocus -> "已暂停（其他应用占用）"
-                                    stats.connected -> "正在收听"
-                                    stats.running -> "正在连接..."
-                                    else -> "未连接"
+                                    stats.pausedByFocus -> strings.statusPausedFocus
+                                    stats.connected -> strings.statusListening
+                                    stats.running -> strings.statusConnecting
+                                    else -> strings.statusDisconnected
                                 },
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
@@ -1096,14 +1134,14 @@ private fun AudioShareHomeScreen(
                                     .height(52.dp),
                                 shape = RoundedCornerShape(16.dp),
                             ) {
-                                Text("恢复收听", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                                Text(strings.resumeListening, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                             }
                             OutlinedButton(
                                 onClick = onDisconnect,
                                 modifier = Modifier.height(52.dp),
                                 shape = RoundedCornerShape(16.dp),
                             ) {
-                                Text("停止", fontSize = 16.sp)
+                                Text(strings.stop, fontSize = 16.sp)
                             }
                         }
                     } else {
@@ -1131,7 +1169,7 @@ private fun AudioShareHomeScreen(
                             }
                         ) {
                             Text(
-                                text = if (stats.running) "停止收听" else "开始收听",
+                                text = if (stats.running) strings.stopListening else strings.startListening,
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -1148,7 +1186,7 @@ private fun AudioShareHomeScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "场景模式",
+                        text = strings.sceneModes,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1157,7 +1195,7 @@ private fun AudioShareHomeScreen(
                         editingScene = null
                         showAddScene = true
                     }) {
-                        Text("+ 添加自定义场景")
+                        Text(strings.addCustomScene)
                     }
                 }
 
@@ -1215,15 +1253,15 @@ private fun AudioShareHomeScreen(
                         ) {
                             Text(
                                 text = when {
-                                    stats.muted -> "独立接收增益 · 已静音"
-                                    stats.volume > 1.01f -> "独立接收增益 · ${(stats.volume * 100).roundToInt()}%（增强）"
-                                    else -> "独立接收增益 · ${(stats.volume * 100).roundToInt()}%"
+                                    stats.muted -> "${strings.gainLabel} · ${strings.muted}"
+                                    stats.volume > 1.01f -> "${strings.gainLabel} · ${(stats.volume * 100).roundToInt()}% (${strings.boostTag})"
+                                    else -> "${strings.gainLabel} · ${(stats.volume * 100).roundToInt()}%"
                                 },
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Medium,
                             )
                             TextButton(onClick = onToggleMute) {
-                                Text(if (stats.muted) "恢复" else "静音")
+                                Text(if (stats.muted) strings.unmute else strings.mute)
                             }
                         }
                         Slider(
@@ -1247,7 +1285,7 @@ private fun AudioShareHomeScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = "手机媒体音量 · ${(mediaVolume * 100).roundToInt()}%",
+                                text = "${strings.mediaVolLabel} · ${(mediaVolume * 100).roundToInt()}%",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -1261,6 +1299,84 @@ private fun AudioShareHomeScreen(
                             },
                             valueRange = 0f..1f
                         )
+                    }
+                }
+            }
+
+            // Reverse Microphone Card (Phone -> PC over UDP 19003)
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (micState.running) {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                    }
+                ),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = strings.reverseMicTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = when {
+                                    micState.error != null -> micState.error
+                                    micState.running && micState.muted -> strings.reverseMicMuted
+                                    micState.running -> "${strings.reverseMicRunning} ($lanHost:19003)"
+                                    else -> strings.reverseMicSub
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (micState.running) {
+                                TextButton(onClick = onToggleMicMute) {
+                                    Text(if (micState.muted) strings.unmute else strings.mute)
+                                }
+                            }
+                            FilledTonalButton(
+                                onClick = {
+                                    if (micState.running) {
+                                        onStopMic()
+                                    } else {
+                                        micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                }
+                            ) {
+                                Text(if (micState.running) strings.reverseMicOff else strings.reverseMicOn)
+                            }
+                        }
+                    }
+                    if (micState.running) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.5f))
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(micState.level.coerceIn(0f, 1f))
+                                    .height(6.dp)
+                                    .background(MaterialTheme.colorScheme.primary)
+                            )
+                        }
                     }
                 }
             }
@@ -1449,7 +1565,21 @@ private fun AudioShareHomeScreen(
                     )
                 }
 
-                Text("外观主题", style = MaterialTheme.typography.titleSmall)
+                Text(strings.languageTitle, style = MaterialTheme.typography.titleSmall)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AppLanguage.entries.forEach { l ->
+                        FilterChip(
+                            selected = appLanguage == l,
+                            onClick = { onLanguageChange(l) },
+                            label = { Text(l.label) }
+                        )
+                    }
+                }
+
+                Text(strings.themeTitle, style = MaterialTheme.typography.titleSmall)
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)

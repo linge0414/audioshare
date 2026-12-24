@@ -1,3 +1,4 @@
+pub mod mic_output;
 pub mod process_loopback;
 pub mod resampler;
 
@@ -8,6 +9,9 @@ use cpal::{SampleFormat, Stream, StreamConfig};
 use thiserror::Error;
 use tracing::{info, warn};
 
+pub use mic_output::{
+    parse_mic_packet, start_mic_output, MicOutputHandle, DEFAULT_MIC_PORT,
+};
 pub use process_loopback::{
     list_active_audio_apps, start_process_loopback_capture_f32, AudioAppInfo,
     ProcessLoopbackCapture,

@@ -1,11 +1,14 @@
 mod engine;
+mod mic_rx;
 
 use std::sync::Arc;
 
 use audioshare_win_audio::{
-    check_audio_health, list_active_audio_apps, list_output_devices, VIRTUAL_AUDIO_DRIVER_URL,
+    check_audio_health, list_active_audio_apps, list_output_devices, DEFAULT_MIC_PORT,
+    VIRTUAL_AUDIO_DRIVER_URL,
 };
 use engine::{list_lan_interfaces, ActiveSession, HostStatusSnapshot, StartStreamConfig};
+use mic_rx::{idle_mic_status, MicReceiverHandle, MicStatusDto};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -19,6 +22,7 @@ const AUTOSTART_VALUE_NAME: &str = "AudioShare";
 
 struct AppState {
     session: Arc<Mutex<Option<ActiveSession>>>,
+    mic_session: Arc<Mutex<Option<MicReceiverHandle>>>,
     last_config: Arc<Mutex<Option<StartStreamConfig>>>,
     src_submenu: Arc<std::sync::Mutex<Option<Submenu<tauri::Wry>>>>,
 }
@@ -176,6 +180,40 @@ async fn switch_preset(
     } else {
         Ok(idle_snapshot())
     }
+}
+
+#[tauri::command]
+async fn start_mic_receiver(
+    port: Option<u16>,
+    device_index: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<MicStatusDto, String> {
+    let p = port.unwrap_or(DEFAULT_MIC_PORT);
+    let mut guard = state.mic_session.lock().await;
+    if let Some(prev) = guard.take() {
+        prev.stop();
+    }
+    let handle = MicReceiverHandle::start(p, device_index)?;
+    let snap = handle.snapshot();
+    *guard = Some(handle);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn stop_mic_receiver(state: State<'_, AppState>) -> Result<MicStatusDto, String> {
+    if let Some(prev) = state.mic_session.lock().await.take() {
+        prev.stop();
+    }
+    Ok(idle_mic_status(DEFAULT_MIC_PORT))
+}
+
+#[tauri::command]
+async fn get_mic_status(state: State<'_, AppState>) -> Result<MicStatusDto, String> {
+    let guard = state.mic_session.lock().await;
+    Ok(match guard.as_ref() {
+        Some(h) => h.snapshot(),
+        None => idle_mic_status(DEFAULT_MIC_PORT),
+    })
 }
 
 #[tauri::command]
@@ -457,6 +495,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(AppState {
             session: Arc::new(Mutex::new(None)),
+            mic_session: Arc::new(Mutex::new(None)),
             last_config: Arc::new(Mutex::new(None)),
             src_submenu: Arc::new(std::sync::Mutex::new(None)),
         })
@@ -574,8 +613,12 @@ pub fn run() {
                     "quit" => {
                         let st = app.state::<AppState>();
                         let sess = st.session.clone();
+                        let mic = st.mic_session.clone();
                         tauri::async_runtime::block_on(async move {
                             if let Some(prev) = sess.lock().await.take() {
+                                prev.stop();
+                            }
+                            if let Some(prev) = mic.lock().await.take() {
                                 prev.stop();
                             }
                         });
@@ -626,6 +669,9 @@ pub fn run() {
             switch_source,
             switch_preset,
             refresh_tray_sources,
+            start_mic_receiver,
+            stop_mic_receiver,
+            get_mic_status,
             toggle_mute,
             get_waveform,
             get_status,
