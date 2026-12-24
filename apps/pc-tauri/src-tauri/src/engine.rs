@@ -61,6 +61,7 @@ pub struct ConnectedClientDto {
     pub quality: String, // "good" | "fair" | "poor"
     pub lost_packets: u32,
     pub jitter_ms: u16,
+    pub rtt_ms: Option<u32>,
     pub idle_secs: u64,
 }
 
@@ -108,7 +109,18 @@ struct ConnectedClient {
     transport: ClientTransport,
     lost_packets: AtomicU64,
     jitter_ms: AtomicU64,
+    rtt_ms: AtomicU64,
     last_seen_ms: AtomicU64,
+}
+
+enum CaptureCommand {
+    SwitchSource {
+        source_mode: String,
+        device_index: Option<usize>,
+        target_pid: Option<u32>,
+        reply: std::sync::mpsc::SyncSender<Result<String, String>>,
+    },
+    Stop,
 }
 
 struct SharedHostState {
@@ -144,8 +156,8 @@ pub struct ActiveSession {
     state: Arc<SharedHostState>,
     shutdown_tx: watch::Sender<bool>,
     _adb: Option<AdbTunnelHandle>,
-    /// Dropping this sender signals the dedicated OS audio capture thread to stop and drop `cpal::Stream`.
-    _capture_stop_tx: std::sync::mpsc::SyncSender<()>,
+    /// Sends live source-switch or stop commands to the owning OS audio capture thread.
+    capture_cmd_tx: std::sync::mpsc::SyncSender<CaptureCommand>,
 }
 
 impl ActiveSession {
@@ -169,29 +181,36 @@ impl ActiveSession {
         let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(128);
         let (capture_init_tx, capture_init_rx) =
             std::sync::mpsc::sync_channel::<Result<String, String>>(1);
-        let (capture_stop_tx, capture_stop_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let cap_source_mode = cfg.source_mode.clone();
-        let cap_device_index = cfg.device_index;
+        let (capture_cmd_tx, capture_cmd_rx) = std::sync::mpsc::sync_channel::<CaptureCommand>(8);
+        let mut cap_source_mode = cfg.source_mode.clone();
+        let mut cap_device_index = cfg.device_index;
         let cap_target_pid = cfg.target_pid;
         let shared_source_desc = Arc::new(std::sync::Mutex::new(String::new()));
         let cap_source_desc = shared_source_desc.clone();
         let cap_audio_tx = audio_tx.clone();
 
         std::thread::spawn(move || {
-            let cap_res = if cap_source_mode == "app" {
-                match cap_target_pid {
-                    Some(pid) => start_process_loopback_capture_f32(pid, capture_chunk_ms, audio_tx)
-                        .map(AudioCaptureHandle::Process)
-                        .map_err(|e| e.to_string()),
-                    None => Err("请选择要采集的目标应用".to_string()),
+            let open_capture = |mode: &str,
+                                dev_idx: Option<usize>,
+                                pid_opt: Option<u32>|
+             -> Result<AudioCaptureHandle, String> {
+                if mode == "app" {
+                    match pid_opt {
+                        Some(pid) => {
+                            start_process_loopback_capture_f32(pid, capture_chunk_ms, cap_audio_tx.clone())
+                                .map(AudioCaptureHandle::Process)
+                                .map_err(|e| e.to_string())
+                        }
+                        None => Err("请选择要采集的目标应用".to_string()),
+                    }
+                } else {
+                    start_loopback_capture_f32(dev_idx, capture_chunk_ms, cap_audio_tx.clone())
+                        .map(AudioCaptureHandle::System)
+                        .map_err(|e| e.to_string())
                 }
-            } else {
-                start_loopback_capture_f32(cap_device_index, capture_chunk_ms, audio_tx)
-                    .map(AudioCaptureHandle::System)
-                    .map_err(|e| e.to_string())
             };
 
-            match cap_res {
+            match open_capture(&cap_source_mode, cap_device_index, cap_target_pid) {
                 Ok(handle) => {
                     let desc = handle.source_description();
                     if let Ok(mut d) = cap_source_desc.lock() {
@@ -199,7 +218,7 @@ impl ActiveSession {
                     }
                     let _ = capture_init_tx.send(Ok(desc));
 
-                    let follow_default = cap_source_mode == "system" && cap_device_index.is_none();
+                    let mut follow_default = cap_source_mode == "system" && cap_device_index.is_none();
                     let mut handle_opt = Some(handle);
                     let mut current_default = if follow_default {
                         audioshare_win_audio::check_audio_health().default_device_name
@@ -208,15 +227,63 @@ impl ActiveSession {
                     };
 
                     // Keep `AudioCaptureHandle` alive on its owning OS thread until session stops.
-                    // When following Windows default output device, automatically hot-swap on changes.
+                    // Supports live hot-switching and Windows default output device auto-follow.
                     loop {
-                        match capture_stop_rx.recv_timeout(Duration::from_secs(2)) {
-                            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        match capture_cmd_rx.recv_timeout(Duration::from_secs(2)) {
+                            Ok(CaptureCommand::Stop)
+                            | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            Ok(CaptureCommand::SwitchSource {
+                                source_mode,
+                                device_index,
+                                target_pid,
+                                reply,
+                            }) => {
+                                let prev = handle_opt.take();
+                                drop(prev);
+                                match open_capture(&source_mode, device_index, target_pid) {
+                                    Ok(new_handle) => {
+                                        let new_desc = new_handle.source_description();
+                                        if let Ok(mut d) = cap_source_desc.lock() {
+                                            *d = new_desc.clone();
+                                        }
+                                        cap_source_mode = source_mode;
+                                        cap_device_index = device_index;
+                                        follow_default =
+                                            cap_source_mode == "system" && cap_device_index.is_none();
+                                        current_default = if follow_default {
+                                            audioshare_win_audio::check_audio_health()
+                                                .default_device_name
+                                        } else {
+                                            None
+                                        };
+                                        handle_opt = Some(new_handle);
+                                        let _ = reply.send(Ok(new_desc));
+                                    }
+                                    Err(err) => {
+                                        // Best-effort restore previous default device capture on switch failure.
+                                        if let Ok(fallback) = open_capture("system", None, None) {
+                                            let desc = fallback.source_description();
+                                            if let Ok(mut d) = cap_source_desc.lock() {
+                                                *d = desc;
+                                            }
+                                            cap_source_mode = "system".into();
+                                            cap_device_index = None;
+                                            follow_default = true;
+                                            current_default =
+                                                audioshare_win_audio::check_audio_health()
+                                                    .default_device_name;
+                                            handle_opt = Some(fallback);
+                                        }
+                                        let _ = reply.send(Err(err));
+                                    }
+                                }
+                            }
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                                 if !follow_default {
                                     continue;
                                 }
-                                let latest = audioshare_win_audio::check_audio_health().default_device_name;
+                                let latest =
+                                    audioshare_win_audio::check_audio_health().default_device_name;
                                 if latest.is_some() && latest != current_default {
                                     info!(
                                         "Windows default output changed: {:?} -> {:?}, rebuilding loopback capture",
@@ -252,6 +319,7 @@ impl ActiveSession {
                 }
             }
         });
+        drop(audio_tx);
 
         let _initial_source_desc = capture_init_rx
             .recv()
@@ -538,7 +606,7 @@ impl ActiveSession {
             state,
             shutdown_tx,
             _adb: adb,
-            _capture_stop_tx: capture_stop_tx,
+            capture_cmd_tx,
         })
     }
 
@@ -555,11 +623,17 @@ impl ActiveSession {
             };
             let lost = c.lost_packets.load(Ordering::Relaxed) as u32;
             let jitter = c.jitter_ms.load(Ordering::Relaxed) as u16;
+            let raw_rtt = c.rtt_ms.load(Ordering::Relaxed);
+            let rtt_ms = if raw_rtt == u64::MAX {
+                None
+            } else {
+                Some(raw_rtt as u32)
+            };
             let seen_ms = c.last_seen_ms.load(Ordering::Relaxed);
             let idle_secs = now_epoch_ms.saturating_sub(seen_ms) / 1000;
-            let quality = if idle_secs > 6 || jitter > 120 {
+            let quality = if idle_secs > 6 || jitter > 120 || rtt_ms.is_some_and(|r| r > 220) {
                 "poor"
-            } else if jitter > 45 {
+            } else if jitter > 45 || rtt_ms.is_some_and(|r| r > 90) {
                 "fair"
             } else {
                 "good"
@@ -572,6 +646,7 @@ impl ActiveSession {
                 quality: quality.to_string(),
                 lost_packets: lost,
                 jitter_ms: jitter,
+                rtt_ms,
                 idle_secs,
             });
         }
@@ -597,6 +672,7 @@ impl ActiveSession {
                         quality: quality.to_string(),
                         lost_packets: 0,
                         jitter_ms: 0,
+                        rtt_ms: None,
                         idle_secs,
                     });
                 }
@@ -666,7 +742,38 @@ impl ActiveSession {
         next
     }
 
+    pub async fn switch_source(
+        &self,
+        source_mode: String,
+        device_index: Option<usize>,
+        target_pid: Option<u32>,
+    ) -> Result<String, String> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
+        self.capture_cmd_tx
+            .send(CaptureCommand::SwitchSource {
+                source_mode,
+                device_index,
+                target_pid,
+                reply: reply_tx,
+            })
+            .map_err(|_| "音频采集线程已退出".to_string())?;
+        tokio::task::spawn_blocking(move || reply_rx.recv())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|_| "等待切换音源响应失败".to_string())?
+    }
+
+    pub async fn switch_preset(&self, preset: String) -> Result<(), String> {
+        let preset_enum = parse_preset(&preset);
+        let new_spec = preset_enum.spec();
+        *self.state.spec.write().await = new_spec;
+        *self.state.preset_name.write().await = preset;
+        let _ = self.state.preset_tx.send(new_spec).await;
+        Ok(())
+    }
+
     pub fn stop(&self) {
+        let _ = self.capture_cmd_tx.try_send(CaptureCommand::Stop);
         let _ = self.shutdown_tx.send(true);
     }
 }
@@ -827,6 +934,7 @@ async fn handle_direct_client(
                 transport: ClientTransport::LanUdp(udp_target),
                 lost_packets: AtomicU64::new(0),
                 jitter_ms: AtomicU64::new(0),
+                rtt_ms: AtomicU64::new(u64::MAX),
                 last_seen_ms: AtomicU64::new(now_ms()),
             },
         );
@@ -845,11 +953,15 @@ async fn handle_direct_client(
                         client_time_ms,
                         lost_packets,
                         jitter_ms,
+                        rtt_ms,
                     }) = serde_json::from_str::<ControlMessage>(&line)
                     {
                         if let Some(c) = state.clients.read().await.get(&client_id) {
                             c.lost_packets.store(lost_packets as u64, Ordering::Relaxed);
                             c.jitter_ms.store(jitter_ms as u64, Ordering::Relaxed);
+                            if let Some(r) = rtt_ms {
+                                c.rtt_ms.store(r as u64, Ordering::Relaxed);
+                            }
                             c.last_seen_ms.store(now_ms(), Ordering::Relaxed);
                         }
                         let _ = write_json_line(
@@ -875,6 +987,7 @@ async fn handle_direct_client(
                 transport: ClientTransport::StreamTcp(tcp_tx),
                 lost_packets: AtomicU64::new(0),
                 jitter_ms: AtomicU64::new(0),
+                rtt_ms: AtomicU64::new(u64::MAX),
                 last_seen_ms: AtomicU64::new(now_ms()),
             },
         );

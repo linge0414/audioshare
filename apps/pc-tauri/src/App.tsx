@@ -65,6 +65,7 @@ interface ConnectedClient {
   quality: "good" | "fair" | "poor";
   lostPackets: number;
   jitterMs: number;
+  rttMs: number | null;
   idleSecs: number;
 }
 
@@ -267,6 +268,7 @@ export default function App() {
       if (selectedPid === null && activeApps.length > 0) {
         setSelectedPid(activeApps[0].pid);
       }
+      invoke("refresh_tray_sources").catch(() => {});
     } catch (e) {
       setErrorMsg(String(e));
     }
@@ -283,7 +285,7 @@ export default function App() {
       setCheckingUpdate(true);
       if (manual) setUpdateStatus("正在检查更新...");
       const endpoint = updateUrl.trim() || DEFAULT_UPDATE_URL;
-      const currentVer = status?.version || "0.4.2";
+      const currentVer = status?.version || "0.5.0";
       try {
         const resp = await fetch(endpoint, {
           headers: { Accept: "application/vnd.github+json" },
@@ -494,6 +496,46 @@ export default function App() {
     try {
       await invoke<boolean>("toggle_mute");
       const st = await invoke<HostStatus>("get_status");
+      setStatus(st);
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  };
+
+  const handleHotSwitchSource = async (
+    nextMode: "system" | "app",
+    nextDev: number | null,
+    nextPid: number | null
+  ) => {
+    setSourceMode(nextMode);
+    setSelectedDevice(nextDev);
+    setSelectedPid(nextPid);
+    localStorage.setItem("as_source_mode", nextMode);
+    localStorage.setItem("as_device_index", nextDev === null ? "" : String(nextDev));
+    localStorage.setItem("as_target_pid", nextPid === null ? "" : String(nextPid));
+    if (!status?.running) return;
+    if (nextMode === "app" && nextPid === null) return;
+    setErrorMsg(null);
+    try {
+      const st = await invoke<HostStatus>("switch_source", {
+        sourceMode: nextMode,
+        deviceIndex: nextDev,
+        targetPid: nextPid,
+      });
+      setStatus(st);
+      invoke("refresh_tray_sources").catch(() => {});
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  };
+
+  const handleHotSwitchPreset = async (nextPreset: string) => {
+    setPreset(nextPreset);
+    localStorage.setItem("as_preset", nextPreset);
+    if (!status?.running) return;
+    setErrorMsg(null);
+    try {
+      const st = await invoke<HostStatus>("switch_preset", { preset: nextPreset });
       setStatus(st);
     } catch (e) {
       setErrorMsg(String(e));
@@ -888,7 +930,8 @@ export default function App() {
                       </span>
                     </div>
                     <div className="text-[10px] text-slate-400 truncate mt-0.5">
-                      {c.channel} · 抖动 {c.jitterMs}ms · 丢包 {c.lostPackets} · {c.addr}
+                      {c.channel}
+                      {c.rttMs !== null ? ` · RTT ${c.rttMs}ms` : ""} · 抖动 {c.jitterMs}ms · 丢包 {c.lostPackets} · {c.addr}
                     </div>
                   </div>
                   <button
@@ -909,18 +952,16 @@ export default function App() {
           <div className="flex items-center justify-between">
             <div className="flex gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800">
               <button
-                disabled={isRunning}
-                onClick={() => setSourceMode("system")}
-                className={`px-2.5 py-1 rounded-lg text-xs flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 ${
+                onClick={() => handleHotSwitchSource("system", selectedDevice, selectedPid)}
+                className={`px-2.5 py-1 rounded-lg text-xs flex items-center gap-1.5 transition cursor-pointer ${
                   sourceMode === "system" ? "bg-slate-800 text-white font-medium" : "text-slate-400 hover:text-slate-200"
                 }`}
               >
                 <Speaker className="w-3.5 h-3.5" /> 系统全局
               </button>
               <button
-                disabled={isRunning}
-                onClick={() => setSourceMode("app")}
-                className={`px-2.5 py-1 rounded-lg text-xs flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 ${
+                onClick={() => handleHotSwitchSource("app", selectedDevice, selectedPid ?? apps[0]?.pid ?? null)}
+                className={`px-2.5 py-1 rounded-lg text-xs flex items-center gap-1.5 transition cursor-pointer ${
                   sourceMode === "app" ? "bg-slate-800 text-white font-medium" : "text-slate-400 hover:text-slate-200"
                 }`}
               >
@@ -931,7 +972,7 @@ export default function App() {
             <button
               onClick={refreshAudioMeta}
               className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition cursor-pointer"
-              title="刷新设备与应用列表"
+              title="刷新设备与应用列表（同步更新托盘菜单）"
             >
               <RefreshCw className="w-3.5 h-3.5" />
             </button>
@@ -939,10 +980,15 @@ export default function App() {
 
           {sourceMode === "system" ? (
             <select
-              disabled={isRunning}
               value={selectedDevice === null ? "" : String(selectedDevice)}
-              onChange={(e) => setSelectedDevice(e.target.value === "" ? null : Number(e.target.value))}
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-100 disabled:opacity-50"
+              onChange={(e) =>
+                handleHotSwitchSource(
+                  "system",
+                  e.target.value === "" ? null : Number(e.target.value),
+                  selectedPid
+                )
+              }
+              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-100"
             >
               <option value="">跟随 Windows 默认输出设备（热插拔自动跟随）</option>
               {devices.map((d) => (
@@ -954,10 +1000,11 @@ export default function App() {
             </select>
           ) : apps.length > 0 ? (
             <select
-              disabled={isRunning}
               value={selectedPid === null ? "" : String(selectedPid)}
-              onChange={(e) => setSelectedPid(Number(e.target.value))}
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-100 disabled:opacity-50"
+              onChange={(e) =>
+                handleHotSwitchSource("app", selectedDevice, Number(e.target.value))
+              }
+              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-100"
             >
               {apps.map((a) => (
                 <option key={a.pid} value={a.pid}>
@@ -976,7 +1023,9 @@ export default function App() {
         {/* Quality Preset & Local Options */}
         <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3.5 flex flex-col gap-2.5">
           <div className="flex items-center justify-between text-xs">
-            <span className="text-slate-300 font-medium">Opus 默认音质预设</span>
+            <span className="text-slate-300 font-medium">
+              Opus 默认音质预设{isRunning ? "（可热切换）" : ""}
+            </span>
             <label className="flex items-center gap-1.5 text-slate-400 cursor-pointer">
               <input
                 type="checkbox"
@@ -992,9 +1041,8 @@ export default function App() {
             {PRESETS.map((p) => (
               <button
                 key={p.id}
-                disabled={isRunning}
-                onClick={() => setPreset(p.id)}
-                className={`rounded-xl border px-2.5 py-2 text-left transition cursor-pointer disabled:opacity-50 ${
+                onClick={() => handleHotSwitchPreset(p.id)}
+                className={`rounded-xl border px-2.5 py-2 text-left transition cursor-pointer ${
                   preset === p.id
                     ? "bg-blue-500/15 border-blue-500 text-blue-200"
                     : "bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700"

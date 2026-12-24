@@ -147,6 +147,8 @@ pub enum ControlMessage {
         client_time_ms: u64,
         lost_packets: u32,
         jitter_ms: u16,
+        #[serde(default)]
+        rtt_ms: Option<u32>,
     },
     HeartbeatAck {
         client_time_ms: u64,

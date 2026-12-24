@@ -282,7 +282,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audioshare-adb"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "tokio",
  "tracing",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "audioshare-android-ffi"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "audioshare-core",
  "audioshare-crypto",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "audioshare-core"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "audioshare-crypto",
  "audioshare-protocol",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "audioshare-crypto"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "audioshare-protocol",
  "base64 0.22.1",
@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "audioshare-p2p"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "audioshare-protocol",
  "rand",
@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "audioshare-pc-cli"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "audioshare-adb",
  "audioshare-core",
@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "audioshare-pc-tauri"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "audioshare-adb",
  "audioshare-core",
@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "audioshare-protocol"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "audioshare-relay-server"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "audioshare-protocol",
  "axum",
@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "audioshare-win-audio"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "cpal",
  "thiserror 2.0.24",

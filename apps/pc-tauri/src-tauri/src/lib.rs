@@ -20,6 +20,30 @@ const AUTOSTART_VALUE_NAME: &str = "AudioShare";
 struct AppState {
     session: Arc<Mutex<Option<ActiveSession>>>,
     last_config: Arc<Mutex<Option<StartStreamConfig>>>,
+    src_submenu: Arc<std::sync::Mutex<Option<Submenu<tauri::Wry>>>>,
+}
+
+fn rebuild_tray_source_submenu(app: &tauri::AppHandle, submenu: &Submenu<tauri::Wry>) {
+    if let Ok(existing) = submenu.items() {
+        for item in existing {
+            let _ = submenu.remove(&item);
+        }
+    }
+    if let Ok(sys_item) =
+        MenuItem::with_id(app, "src:system", "系统全局 (默认设备)", true, None::<&str>)
+    {
+        let _ = submenu.append(&sys_item);
+    }
+    if let Ok(active_apps) = list_active_audio_apps() {
+        for a in active_apps.into_iter().take(8) {
+            let id = format!("src:app:{}", a.pid);
+            let tag = if a.is_active { "● " } else { "" };
+            let label = format!("{tag}{} (PID {})", a.name, a.pid);
+            if let Ok(item) = MenuItem::with_id(app, id, label, true, None::<&str>) {
+                let _ = submenu.append(&item);
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -113,6 +137,54 @@ async fn stop_streaming(state: State<'_, AppState>) -> Result<HostStatusSnapshot
         prev.stop();
     }
     Ok(idle_snapshot())
+}
+
+#[tauri::command]
+async fn switch_source(
+    source_mode: String,
+    device_index: Option<usize>,
+    target_pid: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<HostStatusSnapshot, String> {
+    if let Some(cfg) = state.last_config.lock().await.as_mut() {
+        cfg.source_mode = source_mode.clone();
+        cfg.device_index = device_index;
+        cfg.target_pid = target_pid;
+    }
+    let guard = state.session.lock().await;
+    if let Some(sess) = guard.as_ref() {
+        sess.switch_source(source_mode, device_index, target_pid)
+            .await?;
+        Ok(sess.snapshot().await)
+    } else {
+        Ok(idle_snapshot())
+    }
+}
+
+#[tauri::command]
+async fn switch_preset(
+    preset: String,
+    state: State<'_, AppState>,
+) -> Result<HostStatusSnapshot, String> {
+    if let Some(cfg) = state.last_config.lock().await.as_mut() {
+        cfg.preset = preset.clone();
+    }
+    let guard = state.session.lock().await;
+    if let Some(sess) = guard.as_ref() {
+        sess.switch_preset(preset).await?;
+        Ok(sess.snapshot().await)
+    } else {
+        Ok(idle_snapshot())
+    }
+}
+
+#[tauri::command]
+fn refresh_tray_sources(app: tauri::AppHandle, state: State<'_, AppState>) {
+    if let Ok(guard) = state.src_submenu.lock() {
+        if let Some(sub) = guard.as_ref() {
+            rebuild_tray_source_submenu(&app, sub);
+        }
+    }
 }
 
 #[tauri::command]
@@ -385,6 +457,7 @@ pub fn run() {
         .manage(AppState {
             session: Arc::new(Mutex::new(None)),
             last_config: Arc::new(Mutex::new(None)),
+            src_submenu: Arc::new(std::sync::Mutex::new(None)),
         })
         .setup(|app| {
             #[cfg(windows)]
@@ -407,22 +480,11 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
-            let src_sys_i =
-                MenuItem::with_id(app, "src:system", "系统全局 (默认设备)", true, None::<&str>)?;
-            let mut src_items: Vec<Box<dyn tauri::menu::IsMenuItem<_>>> = Vec::new();
-            src_items.push(Box::new(src_sys_i));
-            if let Ok(active_apps) = list_active_audio_apps() {
-                for a in active_apps.into_iter().take(6) {
-                    let id = format!("src:app:{}", a.pid);
-                    let label = format!("{} (PID {})", a.name, a.pid);
-                    if let Ok(item) = MenuItem::with_id(app, id, label, true, None::<&str>) {
-                        src_items.push(Box::new(item));
-                    }
-                }
+            let src_menu = Submenu::new(app, "切换音频来源", true)?;
+            rebuild_tray_source_submenu(app.handle(), &src_menu);
+            if let Ok(mut g) = app.state::<AppState>().src_submenu.lock() {
+                *g = Some(src_menu.clone());
             }
-            let src_refs: Vec<&dyn tauri::menu::IsMenuItem<_>> =
-                src_items.iter().map(|i| i.as_ref()).collect();
-            let src_menu = Submenu::with_items(app, "切换音频来源", true, &src_refs)?;
             let sep = PredefinedMenuItem::separator(app)?;
             let quit_i = MenuItem::with_id(app, "quit", "退出 AudioShare", true, None::<&str>)?;
             let menu = Menu::with_items(
@@ -463,10 +525,11 @@ pub fn run() {
                             }
                             *last.lock().await = Some(cfg.clone());
                             let mut guard = sess.lock().await;
-                            if let Some(prev) = guard.take() {
-                                prev.stop();
-                            }
-                            if let Ok(active) = ActiveSession::start(cfg).await {
+                            if let Some(active) = guard.as_ref() {
+                                let _ = active
+                                    .switch_source(cfg.source_mode, cfg.device_index, cfg.target_pid)
+                                    .await;
+                            } else if let Ok(active) = ActiveSession::start(cfg).await {
                                 *guard = Some(active);
                             }
                         });
@@ -559,6 +622,9 @@ pub fn run() {
             start_streaming,
             stop_streaming,
             kick_client,
+            switch_source,
+            switch_preset,
+            refresh_tray_sources,
             toggle_mute,
             get_waveform,
             get_status,

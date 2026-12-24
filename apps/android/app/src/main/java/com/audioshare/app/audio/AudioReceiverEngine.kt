@@ -128,6 +128,7 @@ data class StreamStats(
     val bufferedMs: Int = 0,
     val targetMs: Int = 0,
     val jitterMs: Float = 0f,
+    val rttMs: Int? = null,
     val driftPpm: Int = 0,
     val volume: Float = 1.0f,
     val muted: Boolean = false,
@@ -956,17 +957,37 @@ class AudioReceiverEngine(private val context: Context) {
             }
         }
 
-        // Monitor relay lifecycle events & P2P answer until stopped or host disconnects.
+        // Monitor relay lifecycle events, P2P answer, and periodic RTT heartbeat.
+        var lastRelayHbSent = 0L
         try {
             while (isGenActive(myGen) && closedLatch.count > 0L) {
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastRelayHbSent >= 4000L) {
+                    lastRelayHbSent = nowMs
+                    val curStats = _stats.value
+                    sendRelayEnvelope(JSONObject().apply {
+                        put("type", "heartbeat")
+                        put("client_time_ms", nowMs)
+                        put("lost_packets", curStats.packetsLost)
+                        put("jitter_ms", curStats.jitterMs.toInt().coerceAtLeast(0))
+                        if (curStats.rttMs != null) put("rtt_ms", curStats.rttMs)
+                    })
+                }
                 val line = textQueue.poll(1000, TimeUnit.MILLISECONDS) ?: continue
                 val obj = JSONObject(line)
                 if (obj.optString("event") == "host_offline") {
                     throw IllegalStateException("PC 端已断开中继")
                 }
                 val payload = obj.optJSONObject("payload") ?: continue
-                if (payload.optString("type") == "p2p_answer") {
-                    puncher.handleAnswer(payload)
+                when (payload.optString("type")) {
+                    "p2p_answer" -> puncher.handleAnswer(payload)
+                    "heartbeat_ack" -> {
+                        val sentAt = payload.optLong("client_time_ms", 0L)
+                        if (sentAt > 0L) {
+                            val rtt = (System.currentTimeMillis() - sentAt).coerceIn(0L, 60_000L).toInt()
+                            _stats.value = _stats.value.copy(rttMs = rtt)
+                        }
+                    }
                 }
             }
             failure.get()?.let { throw it }
@@ -1160,6 +1181,7 @@ class AudioReceiverEngine(private val context: Context) {
                         put("client_time_ms", sent)
                         put("lost_packets", curStats.packetsLost)
                         put("jitter_ms", curStats.jitterMs.toInt().coerceAtLeast(0))
+                        if (curStats.rttMs != null) put("rtt_ms", curStats.rttMs)
                     }
                     controlWriter.write(request.toString() + "\n")
                     controlWriter.flush()
@@ -1176,6 +1198,8 @@ class AudioReceiverEngine(private val context: Context) {
                         if (ack.optString("type") == "heartbeat_ack" &&
                             ack.optLong("client_time_ms") == sent
                         ) {
+                            val rtt = (android.os.SystemClock.elapsedRealtime() - start).coerceIn(0L, 60_000L).toInt()
+                            _stats.value = _stats.value.copy(rttMs = rtt)
                             lastAck.set(android.os.SystemClock.elapsedRealtime())
                             break
                         }

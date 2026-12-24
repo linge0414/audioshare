@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use audioshare_protocol::{RelayControlEnvelope, RelayEvent, RELAY_BINARY_AUDIO_TAG};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json};
 use axum::routing::get;
@@ -15,6 +16,11 @@ use tokio::sync::{mpsc, Notify, RwLock};
 use tracing::{debug, info, warn};
 
 const CHANNEL_CAPACITY: usize = 128;
+pub const MAX_ROOMS: usize = 100;
+pub const MAX_CLIENTS_PER_ROOM: usize = 16;
+pub const MAX_CONNS_PER_IP: usize = 20;
+pub const MAX_AUDIO_FRAME_BYTES: usize = 16 * 1024;
+pub const MAX_CONTROL_TEXT_BYTES: usize = 8 * 1024;
 
 #[derive(Clone)]
 struct Peer {
@@ -49,6 +55,7 @@ impl Room {
 pub struct RelayState {
     access_key: Option<String>,
     rooms: RwLock<HashMap<String, Room>>,
+    ip_conns: RwLock<HashMap<String, usize>>,
     next_peer_id: AtomicU64,
 }
 
@@ -58,8 +65,30 @@ impl RelayState {
         Arc::new(Self {
             access_key: normalized,
             rooms: RwLock::new(HashMap::new()),
+            ip_conns: RwLock::new(HashMap::new()),
             next_peer_id: AtomicU64::new(1),
         })
+    }
+
+    async fn try_acquire_ip(&self, ip: &str) -> bool {
+        let mut map = self.ip_conns.write().await;
+        let cnt = map.entry(ip.to_string()).or_insert(0);
+        if *cnt >= MAX_CONNS_PER_IP {
+            return false;
+        }
+        *cnt += 1;
+        true
+    }
+
+    async fn release_ip(&self, ip: &str) {
+        let mut map = self.ip_conns.write().await;
+        if let Some(cnt) = map.get_mut(ip) {
+            if *cnt <= 1 {
+                map.remove(ip);
+            } else {
+                *cnt -= 1;
+            }
+        }
     }
 
     fn verify_access_key(&self, query_token: Option<&str>, headers: &HeaderMap) -> bool {
@@ -126,11 +155,34 @@ async fn health_handler(State(state): State<Arc<RelayState>>) -> Json<HealthResp
     })
 }
 
+fn extract_client_ip(headers: &HeaderMap, req_addr: Option<SocketAddr>) -> String {
+    if let Some(v) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Some(v) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(first) = v.split(',').next().map(str::trim) {
+            if !first.is_empty() {
+                return first.to_string();
+            }
+        }
+    }
+    req_addr
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|| "direct".to_string())
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     Query(query): Query<WsQuery>,
     headers: HeaderMap,
     State(state): State<Arc<RelayState>>,
+    req: Request,
 ) -> impl IntoResponse {
     if !state.verify_access_key(query.token.as_deref(), &headers) {
         warn!(room = %query.room, "Rejected unauthorized relay connection");
@@ -143,7 +195,35 @@ async fn ws_handler(
     }
 
     let is_host = query.role.eq_ignore_ascii_case("host");
-    ws.on_upgrade(move |socket| handle_socket(socket, state, room_id, is_host))
+    let peer_addr = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
+    let client_ip = extract_client_ip(&headers, peer_addr);
+
+    if !state.try_acquire_ip(&client_ip).await {
+        warn!(ip = %client_ip, "Rejected relay connection: per-IP limit exceeded");
+        return (StatusCode::TOO_MANY_REQUESTS, "Too many connections from this IP").into_response();
+    }
+
+    {
+        let rooms = state.rooms.read().await;
+        if let Some(room) = rooms.get(&room_id) {
+            if !is_host && room.clients.len() >= MAX_CLIENTS_PER_ROOM {
+                drop(rooms);
+                state.release_ip(&client_ip).await;
+                return (StatusCode::TOO_MANY_REQUESTS, "Room client limit reached").into_response();
+            }
+        } else if rooms.len() >= MAX_ROOMS {
+            drop(rooms);
+            state.release_ip(&client_ip).await;
+            return (StatusCode::SERVICE_UNAVAILABLE, "Relay room capacity reached").into_response();
+        }
+    }
+
+    let state_for_sock = state.clone();
+    ws.max_message_size(MAX_AUDIO_FRAME_BYTES)
+        .on_upgrade(move |socket| async move {
+            handle_socket(socket, state_for_sock.clone(), room_id, is_host).await;
+            state_for_sock.release_ip(&client_ip).await;
+        })
         .into_response()
 }
 
@@ -241,7 +321,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<RelayState>, room_id: Strin
         match msg {
             Message::Binary(data) => {
                 // Only Host can fan-out encrypted binary audio frames (tag = 0x01) to all Clients.
-                if is_host && data.first().copied() == Some(RELAY_BINARY_AUDIO_TAG) {
+                if is_host
+                    && data.len() <= MAX_AUDIO_FRAME_BYTES
+                    && data.first().copied() == Some(RELAY_BINARY_AUDIO_TAG)
+                {
                     let rooms = state.rooms.read().await;
                     if let Some(room) = rooms.get(&room_id) {
                         if !room.owns_host(&out_tx) {
@@ -255,6 +338,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<RelayState>, room_id: Strin
                 }
             }
             Message::Text(text) => {
+                if text.len() > MAX_CONTROL_TEXT_BYTES {
+                    debug!(peer_id = %peer_id, len = text.len(), "Ignored oversized control frame");
+                    continue;
+                }
                 // Directed control / X25519 KeyExchange / reserved P2P signaling envelope.
                 match serde_json::from_str::<RelayControlEnvelope>(&text) {
                     Ok(mut env) => {
@@ -389,6 +476,7 @@ mod tests {
                 client_time_ms: 999,
                 lost_packets: 0,
                 jitter_ms: 10,
+                rtt_ms: Some(25),
             },
         };
         c1_ws
@@ -448,5 +536,17 @@ mod tests {
         peer.audio.try_send(Message::Binary(vec![1])).unwrap();
         peer.send_control(Message::Text("hello".into()));
         assert!(matches!(messages.try_recv(), Ok(Message::Text(_))));
+    }
+
+    #[tokio::test]
+    async fn enforces_per_ip_connection_limit() {
+        let state = RelayState::new(None);
+        for _ in 0..MAX_CONNS_PER_IP {
+            assert!(state.try_acquire_ip("1.2.3.4").await);
+        }
+        assert!(!state.try_acquire_ip("1.2.3.4").await);
+        assert!(state.try_acquire_ip("5.6.7.8").await);
+        state.release_ip("1.2.3.4").await;
+        assert!(state.try_acquire_ip("1.2.3.4").await);
     }
 }

@@ -2025,7 +2025,7 @@ private fun StatsDetailPage(
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Text(
-                    "码率：${"%.1f".format(stats.bitrateKbps)} kbps  ·  时钟漂移：${stats.driftPpm} ppm",
+                    "码率：${"%.1f".format(stats.bitrateKbps)} kbps  ·  RTT：${stats.rttMs?.let { "${it} ms" } ?: "--"}  ·  时钟漂移：${stats.driftPpm} ppm",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
