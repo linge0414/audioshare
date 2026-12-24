@@ -81,6 +81,10 @@ pub struct MicOutputHandle {
 }
 
 impl MicOutputHandle {
+    pub fn clear(&self) {
+        if let Ok(mut q) = self.queue.lock() { q.clear(); }
+    }
+
     /// Pushes mono PCM samples (at `src_rate`) into the low-latency playback ring.
     pub fn push_mono(&self, samples: &[f32], src_rate: u32) {
         let converted = resample_mono_linear(samples, src_rate, self.sample_rate);

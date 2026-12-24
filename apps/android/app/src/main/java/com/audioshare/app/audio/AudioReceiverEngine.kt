@@ -443,27 +443,37 @@ class AudioReceiverEngine(private val context: Context) {
         onConnectionStateChanged?.invoke()
     }
 
-    /**
-     * Encrypts an `ASMIC1` reverse-mic packet using the active room's E2EE key
-     * and sends it over the best cross-network route:
-     * 1) Verified P2P UDP pinhole (`"P2P E2EE"`), otherwise
-     * 2) Active Relay WSS socket (`"Relay E2EE"`).
-     * Returns the route label used, or `null` to fall back to direct LAN UDP.
-     */
-    fun sendCrossNetMicPacket(rawMicPacket: ByteArray): String? {
-        val h = nativeHandle.get()
-        if (h == 0L || !_stats.value.connected) return null
-        val puncher = activeP2pPuncher
+    // Pin the return path to the connection on which the user enabled the mic.
+    // Never reinterpret a failed relay send as permission to contact a saved LAN IP.
+    fun startMic(mic: MicUplinkEngine, host: String, ended: () -> Unit) {
+        val id = nativeHandle.get()
+        val gen = sessionGen.get()
         val ws = activeWebSocket
-        if (puncher == null && ws == null) return null
-        val sealed = runCatching { NativeCore.encryptMicPacket(h, rawMicPacket) }.getOrNull() ?: return null
-        if (puncher?.sendRawPacket(sealed) == true) {
-            return "P2P E2EE"
+        val connected = _stats.value.connected
+        check(!running.get() || (connected && id != 0L)) { "请等待电脑连接完成" }
+        val valid = {
+            sessionGen.get() == gen && (!connected ||
+                (nativeHandle.get() == id && _stats.value.connected && activeWebSocket === ws))
         }
-        if (ws != null && runCatching { ws.send(ByteString.of(*sealed)) }.getOrDefault(false)) {
-            return "Relay E2EE"
+        if (ws == null) {
+            val addr = directSocket.get()?.inetAddress
+            check(!connected || addr != null) { "麦克风通道未就绪" }
+            val target = addr?.takeUnless { it.isLoopbackAddress }?.hostAddress ?: host
+            mic.start(target, null, valid, ended)
+            return
         }
-        return null
+        check(connected && _stats.value.encrypted) { "等待加密连接" }
+        mic.start("", { raw ->
+            val sealed = NativeCore.encryptMicPacket(id, raw) ?: error("麦克风加密失败")
+            if (activeP2pPuncher?.sendRawPacket(sealed) == true) {
+                "P2P E2EE"
+            } else {
+                check(ws.queueSize() < 64 * 1024 && ws.send(ByteString.of(*sealed))) {
+                    "中继不可用，麦克风已停止"
+                }
+                "Relay E2EE"
+            }
+        }, valid, ended)
     }
 
     fun destroy() {

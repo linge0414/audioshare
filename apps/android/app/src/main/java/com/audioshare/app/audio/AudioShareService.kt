@@ -1,6 +1,10 @@
 package com.audioshare.app.audio
 
 import android.app.Notification
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -36,6 +40,7 @@ class AudioShareService : Service() {
     companion object {
         const val CHANNEL_ID = "audioshare_playback"
         const val NOTIFICATION_ID = 1001
+        const val STOP_MIC = "com.audioshare.app.STOP_MIC"
         const val ACTION_STOP = "com.audioshare.app.ACTION_STOP"
         const val ACTION_TOGGLE_MUTE = "com.audioshare.app.ACTION_TOGGLE_MUTE"
         const val ACTION_START_LAST = "com.audioshare.app.ACTION_START_LAST"
@@ -48,6 +53,53 @@ class AudioShareService : Service() {
 
     inner class LocalBinder : Binder() {
         fun getService(): AudioShareService = this@AudioShareService
+    }
+
+    val mic = MicUplinkEngine()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var micForeground = false
+
+    private fun foreground(text: String, playback: Boolean, recording: Boolean) {
+        if (!playback && !recording) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            return
+        }
+        val note = buildNotification(text, engine.stats.value.muted)
+        if (Build.VERSION.SDK_INT >= 30) {
+            val types = (if (playback) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0) or
+                (if (recording) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
+            startForeground(NOTIFICATION_ID, note, types)
+        } else if (Build.VERSION.SDK_INT == 29 && playback) {
+            startForeground(NOTIFICATION_ID, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        } else {
+            startForeground(NOTIFICATION_ID, note)
+        }
+    }
+
+    fun startMic(host: String) {
+        try {
+            micForeground = true
+            foreground("麦克风已开启", engine.stats.value.running, true)
+            engine.startMic(mic, host) {
+                mainHandler.post {
+                    if (micForeground && !mic.state.value.running) finishMic()
+                }
+            }
+        } catch (e: Exception) {
+            mic.fail(e.message ?: "无法启动麦克风")
+            finishMic()
+        }
+    }
+
+    private fun finishMic() {
+        micForeground = false
+        foreground("麦克风已关闭", engine.stats.value.running, false)
+        syncNotificationAndMediaSession()
+    }
+
+    fun stopMic() {
+        mic.stop()
+        if (micForeground) finishMic()
     }
 
     private val binder = LocalBinder()
@@ -110,6 +162,7 @@ class AudioShareService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            STOP_MIC -> stopMic()
             ACTION_STOP -> {
                 stopStreaming()
                 stopSelf()
@@ -297,6 +350,7 @@ class AudioShareService : Service() {
     }
 
     fun startStreaming(config: ConnectionConfig) {
+        if (micForeground) stopMic()
         lastConfig = config
         isRunning = true
         isPausedByFocus = false
@@ -305,15 +359,14 @@ class AudioShareService : Service() {
         acquireWakeLock()
         registerNoisyReceiver()
         updateMediaSessionState(isPlaying = true, title = "AudioShare · ${config.mode.label}")
-        startForeground(
-            NOTIFICATION_ID,
-            buildNotification("正在接收 PC 音频 (${config.mode.label} · ${config.tuning.shortLabel()})", false)
-        )
+        foreground("正在接收 PC 音频 (${config.mode.label} · ${config.tuning.shortLabel()})", true, false)
         engine.start(config)
         requestTileRefresh()
     }
 
     fun stopStreaming() {
+        micForeground = false
+        mic.stop()
         engine.stop()
         unregisterNoisyReceiver()
         isRunning = false
@@ -326,6 +379,8 @@ class AudioShareService : Service() {
     }
 
     override fun onDestroy() {
+        micForeground = false
+        mic.stop()
         unregisterNoisyReceiver()
         unregisterNetworkCallback()
         isRunning = false
@@ -437,7 +492,7 @@ class AudioShareService : Service() {
         )
 
         val builder = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("AudioShare 运行中")
+            .setContentTitle(if (micForeground) "AudioShare · 麦克风已开启" else "AudioShare 运行中")
             .setContentText(contentText)
             .setSmallIcon(R.drawable.ic_qs_audioshare)
             .setOngoing(true)
@@ -457,10 +512,17 @@ class AudioShareService : Service() {
                 ).build()
             )
 
+        if (micForeground) {
+            val off = PendingIntent.getService(this, 3,
+                Intent(this, AudioShareService::class.java).apply { action = STOP_MIC },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            builder.addAction(Notification.Action.Builder(null, "关闭麦克风", off).build())
+        }
         mediaSession?.sessionToken?.let { token ->
             builder.style = Notification.MediaStyle()
                 .setMediaSession(token)
                 .setShowActionsInCompactView(0, 1)
+                .apply { if (micForeground) setShowActionsInCompactView(0, 1, 2) }
         }
         return builder.build()
     }

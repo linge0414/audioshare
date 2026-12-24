@@ -108,7 +108,6 @@ import androidx.compose.ui.unit.sp
 import com.audioshare.app.audio.AudioCodecOption
 import com.audioshare.app.audio.AudioShareService
 import com.audioshare.app.audio.ConnectionConfig
-import com.audioshare.app.audio.MicUplinkEngine
 import com.audioshare.app.audio.MicUplinkState
 import com.audioshare.app.i18n.AppLanguage
 import com.audioshare.app.i18n.UiStrings
@@ -502,8 +501,6 @@ class MainActivity : ComponentActivity() {
             var accentPreset by remember { mutableStateOf(savedAccent) }
             var appLang by remember { mutableStateOf(savedLang) }
             val strings = remember(appLang) { resolveStrings(appLang) }
-            val micEngine = remember { MicUplinkEngine() }
-            val micState by micEngine.state.collectAsState()
             val useDark = when (themeMode) {
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
                 ThemeMode.LIGHT -> false
@@ -512,6 +509,7 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = buildAudioShareColorScheme(useDark, accentPreset)) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     val boundService by serviceBound.collectAsState()
+                    val micState by (boundService?.mic?.state ?: MutableStateFlow(MicUplinkState())).collectAsState()
                     val stats by (boundService?.engine?.stats ?: MutableStateFlow(StreamStats()))
                         .collectAsState()
                     val spectrum by (boundService?.engine?.spectrumLevels ?: MutableStateFlow(FloatArray(20)))
@@ -544,13 +542,9 @@ class MainActivity : ComponentActivity() {
                             appLang = next
                             prefs.edit().putString("app_lang", next.name).apply()
                         },
-                        onStartMic = { host ->
-                            micEngine.start(host) { pkt ->
-                                boundService?.engine?.sendCrossNetMicPacket(pkt)
-                            }
-                        },
-                        onStopMic = { micEngine.stop() },
-                        onToggleMicMute = { micEngine.setMuted(!micState.muted) },
+                        onStartMic = { host -> boundService?.startMic(host) },
+                        onStopMic = { boundService?.stopMic() },
+                        onToggleMicMute = { boundService?.mic?.setMuted(!micState.muted) },
                         onThemeModeChange = { next ->
                             themeMode = next
                             prefs.edit().putString("theme_mode", next.name).apply()
@@ -713,6 +707,7 @@ private fun AudioShareHomeScreen(
     var showAddScene by remember { mutableStateOf(false) }
     var sceneActionTarget by remember { mutableStateOf<SceneItem?>(null) }
     val ctx = LocalContext.current
+    var confirmLanMic by remember { mutableStateOf(false) }
     val micPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -721,6 +716,21 @@ private fun AudioShareHomeScreen(
         } else {
             Toast.makeText(ctx, if (strings.isEnglish) "Microphone permission denied" else "未授予录音权限", Toast.LENGTH_SHORT).show()
         }
+    }
+    if (confirmLanMic) {
+        AlertDialog(
+            onDismissRequest = { confirmLanMic = false },
+            title = { Text(strings.reverseMicTitle) },
+            text = { Text(if (strings.isEnglish) "Send microphone audio to $lanHost over the local network? Only use a trusted network."
+                else "通过局域网将麦克风声音发送到 $lanHost？请确认电脑地址正确，并仅在可信网络使用。") },
+            confirmButton = { TextButton(onClick = {
+                confirmLanMic = false
+                micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }, enabled = lanHost.isNotBlank()) { Text(strings.reverseMicOn) } },
+            dismissButton = { TextButton(onClick = { confirmLanMic = false }) {
+                Text(if (strings.isEnglish) "Cancel" else "取消")
+            } }
+        )
     }
     val audioMgr = remember { ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     val maxMediaVol = remember { audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
@@ -1339,12 +1349,12 @@ private fun AudioShareHomeScreen(
                                     micState.error != null -> micState.error
                                     micState.running && micState.muted -> strings.reverseMicMuted
                                     micState.running && micState.transportLabel.isNotEmpty() -> "${strings.reverseMicRunning} (${micState.transportLabel})"
-                                    micState.running -> "${strings.reverseMicRunning} ($lanHost:19003)"
+                                    micState.running -> if (strings.isEnglish) "Connecting…" else "正在建立加密连接…"
                                     else -> strings.reverseMicSub
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
+                                maxLines = 3,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
@@ -1359,7 +1369,11 @@ private fun AudioShareHomeScreen(
                                     if (micState.running) {
                                         onStopMic()
                                     } else {
-                                        micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        if (!stats.running || stats.activeChannel.contains("USB")) {
+                                            confirmLanMic = true
+                                        } else {
+                                            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        }
                                     }
                                 }
                             ) {

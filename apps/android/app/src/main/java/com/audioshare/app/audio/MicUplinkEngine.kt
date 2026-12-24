@@ -12,7 +12,11 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.atomic.AtomicBoolean
+import com.audioshare.app.core.NativeCore
+import org.json.JSONObject
+import java.net.SocketTimeoutException
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.flow.update
 import kotlin.math.sqrt
 
 data class MicUplinkState(
@@ -23,165 +27,174 @@ data class MicUplinkState(
     val error: String? = null,
 )
 
-/**
- * Lightweight Phone -> PC reverse microphone uplink over UDP (`ASMIC1`).
- * Captures 24 kHz mono PCM16LE in 20 ms chunks (960B payload, fits in 1 MTU datagram).
- */
+/** One explicit recording session, pinned to a single encrypted destination. */
 class MicUplinkEngine {
-    companion object {
-        const val DEFAULT_PORT = 19003
-        private const val SAMPLE_RATE = 24_000
-        private const val CHUNK_SAMPLES = 480 // 20ms @ 24kHz
-        private const val CHUNK_BYTES = CHUNK_SAMPLES * 2
-        private const val HEADER_LEN = 12
-        private val MAGIC = "ASMIC1".toByteArray(Charsets.US_ASCII)
+    private val _state = MutableStateFlow(MicUplinkState())
+    val state = _state.asStateFlow()
+    private val generation = AtomicLong()
+    @Volatile private var worker: Thread? = null
+    @Volatile private var muted = false
+    @Volatile private var socket: DatagramSocket? = null
+    @Volatile private var recorder: AudioRecord? = null
+
+    fun fail(message: String) {
+        stop()
+        _state.value = MicUplinkState(error = message)
     }
 
-    private val _state = MutableStateFlow(MicUplinkState())
-    val state: StateFlow<MicUplinkState> = _state.asStateFlow()
-
-    private val running = AtomicBoolean(false)
-    @Volatile private var muted = false
-    private var worker: Thread? = null
-
-    @SuppressLint("MissingPermission")
-    fun start(
-        host: String,
-        port: Int = DEFAULT_PORT,
-        crossNetSender: ((ByteArray) -> String?)? = null,
-    ) {
+    fun start(host: String, sender: ((ByteArray) -> String)?, valid: () -> Boolean, ended: () -> Unit) {
         stop()
-        val cleanHost = host.trim()
-        if (cleanHost.isEmpty() && crossNetSender == null) {
-            _state.value = MicUplinkState(running = false, error = "请先配对 PC 或填写局域网 IP")
-            return
-        }
-        running.set(true)
+        val id = generation.incrementAndGet()
         muted = false
-        _state.value = MicUplinkState(running = true, muted = false, transportLabel = "", level = 0f, error = null)
-
-        worker = Thread({
-            var recorder: AudioRecord? = null
-            var socket: DatagramSocket? = null
+        _state.value = MicUplinkState(running = true)
+        val thread = Thread({
+            var handle = 0L
+            var lan: DatagramSocket? = null
+            var failure: String? = null
             try {
-                val targetAddr = if (cleanHost.isNotEmpty()) {
-                    runCatching { InetAddress.getByName(cleanHost) }.getOrNull()
+                val send: (ByteArray) -> String
+                if (sender != null) {
+                    send = sender
                 } else {
-                    null
-                }
-                val minBuf = AudioRecord.getMinBufferSize(
-                    SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                )
-                if (minBuf <= 0) {
-                    throw IllegalStateException("设备不支持 24kHz 录音采样率")
-                }
-                val recBuf = maxOf(minBuf, CHUNK_BYTES * 4)
-                val rec = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    recBuf,
-                )
-                if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                    rec.release()
-                    throw IllegalStateException("初始化麦克风失败，请检查录音权限")
-                }
-                recorder = rec
-                val sock = DatagramSocket(0)
-                socket = sock
-                rec.startRecording()
-
-                val pcm = ByteArray(CHUNK_BYTES)
-                val pktBuf = ByteArray(HEADER_LEN + CHUNK_BYTES)
-                val header = ByteBuffer.wrap(pktBuf, 0, HEADER_LEN).order(ByteOrder.BIG_ENDIAN)
-                var seq = 0
-                var lastUiAt = 0L
-
-                while (running.get() && !Thread.currentThread().isInterrupted) {
-                    var offset = 0
-                    while (offset < CHUNK_BYTES && running.get()) {
-                        val read = rec.read(pcm, offset, CHUNK_BYTES - offset)
-                        if (read <= 0) {
-                            Thread.sleep(2)
-                            break
-                        }
-                        offset += read
-                    }
-                    if (!running.get() || offset < CHUNK_BYTES) continue
-
-                    val isMuted = muted
-                    header.clear()
-                    header.put(MAGIC)
-                    header.put(if (isMuted) 0x01.toByte() else 0x00.toByte())
-                    header.putInt(seq++)
-                    header.put(24.toByte())
-                    if (isMuted) {
-                        pktBuf.fill(0, HEADER_LEN, HEADER_LEN + CHUNK_BYTES)
-                    } else {
-                        System.arraycopy(pcm, 0, pktBuf, HEADER_LEN, CHUNK_BYTES)
-                    }
-                    val crossNetLabel = crossNetSender?.invoke(pktBuf)
-                    val activeLabel = if (crossNetLabel != null) {
-                        crossNetLabel
-                    } else if (targetAddr != null) {
-                        runCatching {
-                            sock.send(DatagramPacket(pktBuf, pktBuf.size, targetAddr, port))
-                        }
-                        "LAN UDP"
-                    } else {
-                        ""
-                    }
-
-                    val now = android.os.SystemClock.elapsedRealtime()
-                    if (now - lastUiAt >= 70L) {
-                        lastUiAt = now
-                        val lvl = if (isMuted) 0f else computeRms(pcm)
-                        _state.value = _state.value.copy(muted = isMuted, transportLabel = activeLabel, level = lvl)
+                    check(host.isNotBlank()) { "请先配对电脑" }
+                    val address = InetAddress.getByName(host)
+                    check(address.isSiteLocalAddress || address.isLinkLocalAddress) { "请选择局域网地址" }
+                    if (id != generation.get()) return@Thread
+                    val sock = DatagramSocket()
+                    lan = sock
+                    socket = sock
+                    sock.connect(address, 19003)
+                    handle = NativeCore.createSession()
+                    check(handle != 0L) { "无法初始化麦克风" }
+                    connectLan(sock, handle)
+                    send = { raw ->
+                        val sealed = NativeCore.encryptMicPacket(handle, raw) ?: error("麦克风加密失败")
+                        sock.send(DatagramPacket(sealed, sealed.size))
+                        "LAN E2EE"
                     }
                 }
+                if (generation.get() == id && valid()) capture(id, valid, send)
             } catch (e: Exception) {
-                if (running.get()) {
-                    _state.value = MicUplinkState(
-                        running = false,
-                        muted = muted,
-                        level = 0f,
-                        error = e.message ?: e.javaClass.simpleName,
-                    )
-                    running.set(false)
-                }
+                failure = e.message ?: "麦克风已停止"
             } finally {
-                runCatching {
-                    recorder?.stop()
-                    recorder?.release()
-                }
-                runCatching { socket?.close() }
-                if (!running.get()) {
-                    _state.value = _state.value.copy(running = false, level = 0f)
+                lan?.close()
+                if (handle != 0L) NativeCore.destroySession(handle)
+                if (generation.get() == id) {
+                    _state.value = MicUplinkState(error = failure)
+                    ended()
                 }
             }
-        }, "AudioShare-MicUplink").apply {
-            isDaemon = true
-            start()
+        }, "AudioShare-MicUplink")
+        worker = thread
+        thread.start()
+    }
+
+    private fun connectLan(sock: DatagramSocket, handle: Long) {
+        val hello = ("ASMK1" + NativeCore.getClientX25519Pub(handle)).toByteArray()
+        val reply = DatagramPacket(ByteArray(1500), 1500)
+        sock.soTimeout = 500
+        repeat(3) {
+            sock.send(DatagramPacket(hello, hello.size))
+            try {
+                sock.receive(reply)
+            } catch (_: SocketTimeoutException) {
+                return@repeat
+            }
+            val msg = JSONObject(String(reply.data, 0, reply.length, Charsets.UTF_8))
+            val pub = msg.getString("pub")
+            val wrapped = msg.getString("wrapped")
+            check(pub.isNotBlank() && wrapped.isNotBlank())
+            val status = NativeCore.configureSession(
+                handle, msg.getJSONObject("spec").toString(), pub, wrapped, 1, true
+            )
+            check(status.startsWith("OK:")) { "麦克风握手失败" }
+            return
+        }
+        error("电脑未响应，请开启新版麦克风接收")
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun capture(id: Long, valid: () -> Boolean, send: (ByteArray) -> String) {
+        val mono = AudioFormat.CHANNEL_IN_MONO
+        val format = AudioFormat.ENCODING_PCM_16BIT
+        val minBuf = AudioRecord.getMinBufferSize(24_000, mono, format)
+        check(minBuf > 0) { "设备不支持 24 kHz 录音" }
+        val pcm = ByteArray(960)
+        val packet = ByteArray(972)
+        val header = ByteBuffer.wrap(packet).order(ByteOrder.BIG_ENDIAN)
+        header.put("ASMIC1".toByteArray())
+        packet[11] = 24
+        var seq = kotlin.random.Random.nextInt()
+        var retries = 0
+        var lastUi = 0L
+        while (generation.get() == id) {
+            check(valid()) { "连接已变化，麦克风已停止" }
+            val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                24_000, mono, format, maxOf(minBuf, pcm.size * 4))
+            recorder = rec
+            try {
+                if (generation.get() != id) return
+                check(rec.state == AudioRecord.STATE_INITIALIZED) { "无法初始化录音设备" }
+                rec.startRecording()
+                check(rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "无法开始录音" }
+                var emptyReads = 0
+                var goodFrames = 0
+                frames@ while (generation.get() == id) {
+                    var offset = 0
+                    while (offset < pcm.size) {
+                        val n = rec.read(pcm, offset, pcm.size - offset)
+                        if (generation.get() != id) return
+                        if (n == AudioRecord.ERROR_DEAD_OBJECT) break@frames
+                        check(n >= 0) { "录音读取失败 ($n)" }
+                        if (n == 0) {
+                            check(++emptyReads <= 25) { "录音设备无响应" }
+                            Thread.sleep(4)
+                            continue
+                        }
+                        emptyReads = 0
+                        offset += n
+                    }
+                    check(valid()) { "连接已变化，麦克风已停止" }
+                    val silent = muted
+                    packet[6] = if (silent) 1 else 0
+                    header.putInt(7, seq++)
+                    if (silent) packet.fill(0, 12) else pcm.copyInto(packet, 12)
+                    if (generation.get() != id) return
+                    val label = send(packet)
+                    if (++goodFrames >= 50) retries = 0
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (now - lastUi >= 80) {
+                        lastUi = now
+                        _state.update { state ->
+                            if (generation.get() != id) state else state.copy(
+                                transportLabel = label, level = if (state.muted) 0f else computeRms(pcm))
+                        }
+                    }
+                }
+            } finally {
+                runCatching { rec.stop() }
+                rec.release()
+                if (recorder === rec) recorder = null
+            }
+            if (generation.get() != id) return
+            check(++retries <= 3) { "录音设备断开，请重新开启" }
+            Thread.sleep(150L * retries)
         }
     }
 
     fun setMuted(value: Boolean) {
         muted = value
-        _state.value = _state.value.copy(muted = value, level = if (value) 0f else _state.value.level)
+        _state.update { it.copy(muted = value, level = if (value) 0f else it.level) }
     }
 
     fun stop() {
-        running.set(false)
-        val w = worker
+        generation.incrementAndGet()
+        worker?.interrupt()
+        socket?.close()
+        socket = null
+        runCatching { recorder?.stop() }
         worker = null
-        if (w != null) {
-            w.interrupt()
-            runCatching { w.join(300) }
-        }
-        _state.value = MicUplinkState(running = false, muted = false, level = 0f, error = null)
+        _state.value = MicUplinkState()
     }
 
     private fun computeRms(pcm: ByteArray): Float {
