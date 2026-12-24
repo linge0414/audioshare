@@ -2,7 +2,7 @@
 
 **把 Windows 电脑的声音，低延迟、端到端加密地传到 Android 手机收听。**
 
-[![Version](https://img.shields.io/badge/version-v0.8.0-2563eb)](https://github.com/linge0414/audioshare/releases)
+[![Version](https://img.shields.io/badge/version-v0.8.1-2563eb)](https://github.com/linge0414/audioshare/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Android%208%2B-06b6d4)](#快速开始)
 
@@ -48,7 +48,7 @@
 
 ### 3. 免账号配对、局域网发现、反向麦克风与端到端加密
 - 扫码（`audioshare://pair?...`）或同局域网一键「发现」（UDP 19002 广播探测，不含密钥）即可连接，无需注册账号。
-- **反向麦克风（手机 → 电脑）**：局域网支持 UDP `19003` 直连，跨网支持通过 **Relay WSS（`0x02` 标签）+ ChaCha20-Poly1305 端到端加密**自动传输（24 kHz 单声道）；在电脑端选择 `CABLE Input`（VB-Cable）即可作为虚拟麦克风供会议软件使用。
+- **反向麦克风（手机 → 电脑）**：局域网支持 UDP `19003` 直连，跨网自动优先走已打通的 **P2P UDP 洞（`0x02` 标签 + E2EE）**，未建立 P2P 时无缝回落 **Relay WSS（E2EE）**（24 kHz 单声道）；在电脑端选择 `CABLE Input`（VB-Cable）即可作为虚拟麦克风供会议和游戏使用。
 - **中 / 英双语国际化**：PC 标题栏与 Android 设置均支持即时切换中文 / English（默认跟随系统）。
 - 使用 `Ed25519` 身份、`X25519 + HKDF-SHA256` 密钥协商和 `ChaCha20-Poly1305` 逐帧 AEAD 加密（20 字节帧头作为 AAD）。
 - PC 端每帧**只编码一次、只加密一次**；多台手机通过公网中继收听时，PC 仅上传 1 份密文，由自建中继 1-to-N 扇出。
@@ -137,7 +137,7 @@ AudioShare 支持将手机麦克风语音（24 kHz 单声道，单帧 20 ms）�
 2. **PC 端开启接收**：在「反向麦克风（手机 → 电脑）」卡片中，输出设备选择 **`CABLE Input (VB-Audio Virtual Cable)`**，点击 **「开启接收」**。（自测时也可以先选「默认输出设备」直接听自己说话。）
 3. **手机端开启麦克风**：点击首页「开启麦克风」并允许录音权限。
    - **同局域网**：自动走 UDP `19003` 直连，延迟最低，适合游戏开黑。
-   - **跨网环境**：若手机已连接到 PC 的中继房间，会自动通过 **Relay WSS（`0x02` 标签）+ ChaCha20-Poly1305 端到端加密**上行传输（卡片显示 `Relay E2EE`）。
+   - **跨网环境**：若已建立 P2P UDP 打洞直连，会自动复用同一条加密通道直传（卡片显示 `P2P E2EE`）；未打通 P2P 时自动回落 **Relay WSS（`0x02` 标签）+ ChaCha20-Poly1305 端到端加密**（卡片显示 `Relay E2EE`）。
 4. **选择虚拟麦克风**：在游戏或语音软件的设置里，将 **输入设备 / 麦克风** 设为 **`CABLE Output (VB-Audio Virtual Cable)`**。说话时 PC 端反向麦克风卡片会显示实时电平条。
 
 > **防回声与延迟提示**

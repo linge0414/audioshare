@@ -18,7 +18,7 @@ import kotlin.math.sqrt
 data class MicUplinkState(
     val running: Boolean = false,
     val muted: Boolean = false,
-    val viaRelay: Boolean = false,
+    val transportLabel: String = "",
     val level: Float = 0f,
     val error: String? = null,
 )
@@ -48,17 +48,17 @@ class MicUplinkEngine {
     fun start(
         host: String,
         port: Int = DEFAULT_PORT,
-        relaySender: ((ByteArray) -> Boolean)? = null,
+        crossNetSender: ((ByteArray) -> String?)? = null,
     ) {
         stop()
         val cleanHost = host.trim()
-        if (cleanHost.isEmpty() && relaySender == null) {
+        if (cleanHost.isEmpty() && crossNetSender == null) {
             _state.value = MicUplinkState(running = false, error = "请先配对 PC 或填写局域网 IP")
             return
         }
         running.set(true)
         muted = false
-        _state.value = MicUplinkState(running = true, muted = false, viaRelay = false, level = 0f, error = null)
+        _state.value = MicUplinkState(running = true, muted = false, transportLabel = "", level = 0f, error = null)
 
         worker = Thread({
             var recorder: AudioRecord? = null
@@ -123,18 +123,23 @@ class MicUplinkEngine {
                     } else {
                         System.arraycopy(pcm, 0, pktBuf, HEADER_LEN, CHUNK_BYTES)
                     }
-                    val sentViaRelay = relaySender?.invoke(pktBuf) == true
-                    if (!sentViaRelay && targetAddr != null) {
+                    val crossNetLabel = crossNetSender?.invoke(pktBuf)
+                    val activeLabel = if (crossNetLabel != null) {
+                        crossNetLabel
+                    } else if (targetAddr != null) {
                         runCatching {
                             sock.send(DatagramPacket(pktBuf, pktBuf.size, targetAddr, port))
                         }
+                        "LAN UDP"
+                    } else {
+                        ""
                     }
 
                     val now = android.os.SystemClock.elapsedRealtime()
                     if (now - lastUiAt >= 70L) {
                         lastUiAt = now
                         val lvl = if (isMuted) 0f else computeRms(pcm)
-                        _state.value = _state.value.copy(muted = isMuted, viaRelay = sentViaRelay, level = lvl)
+                        _state.value = _state.value.copy(muted = isMuted, transportLabel = activeLabel, level = lvl)
                     }
                 }
             } catch (e: Exception) {

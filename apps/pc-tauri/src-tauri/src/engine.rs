@@ -1280,7 +1280,19 @@ fn spawn_udp_demux_task(state: Arc<SharedHostState>, mut stop_rx: watch::Receive
                         continue;
                     }
 
-                    // 2. Check pending STUN Binding Responses (tx_id at bytes 8..20).
+                    // 2. Check E2EE reverse-mic packet (tag 0x02) over verified P2P UDP pinhole.
+                    if len > 29 && data[0] == RELAY_BINARY_MIC_TAG {
+                        if let Ok(plain) = state.room_key.open_mic_packet(&data[1..]) {
+                            if let Ok(g) = state.mic_sink.lock() {
+                                if let Some(tx) = g.as_ref() {
+                                    let _ = tx.try_send(("P2P (E2EE)".to_string(), plain));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    // 3. Check pending STUN Binding Responses (tx_id at bytes 8..20).
                     if len >= 20 && data[0] == 0x01 && data[1] == 0x01 {
                         let mut tx_id = [0u8; 12];
                         tx_id.copy_from_slice(&data[8..20]);

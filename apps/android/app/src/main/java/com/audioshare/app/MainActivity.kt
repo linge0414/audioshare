@@ -546,7 +546,7 @@ class MainActivity : ComponentActivity() {
                         },
                         onStartMic = { host ->
                             micEngine.start(host) { pkt ->
-                                boundService?.engine?.sendRelayMicPacket(pkt) == true
+                                boundService?.engine?.sendCrossNetMicPacket(pkt)
                             }
                         },
                         onStopMic = { micEngine.stop() },
@@ -1338,7 +1338,7 @@ private fun AudioShareHomeScreen(
                                 text = when {
                                     micState.error != null -> micState.error
                                     micState.running && micState.muted -> strings.reverseMicMuted
-                                    micState.running && micState.viaRelay -> "${strings.reverseMicRunning} (Relay E2EE)"
+                                    micState.running && micState.transportLabel.isNotEmpty() -> "${strings.reverseMicRunning} (${micState.transportLabel})"
                                     micState.running -> "${strings.reverseMicRunning} ($lanHost:19003)"
                                     else -> strings.reverseMicSub
                                 },

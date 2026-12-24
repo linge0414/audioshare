@@ -159,6 +159,7 @@ class AudioReceiverEngine(private val context: Context) {
     private var focusRequest: AudioFocusRequest? = null
     private val directSocket = java.util.concurrent.atomic.AtomicReference<Socket?>()
     @Volatile private var activeWebSocket: WebSocket? = null
+    @Volatile private var activeP2pPuncher: P2pHolePuncher? = null
 
     private val running = AtomicBoolean(false)
     private val sessionGen = AtomicLong(0)
@@ -319,6 +320,7 @@ class AudioReceiverEngine(private val context: Context) {
         runCatching { directSocket.getAndSet(null)?.close() }
         val wsToClose = activeWebSocket
         activeWebSocket = null
+        activeP2pPuncher = null
         runCatching { wsToClose?.cancel() }
         workerJob?.cancel()
         statsJob?.cancel()
@@ -443,15 +445,25 @@ class AudioReceiverEngine(private val context: Context) {
 
     /**
      * Encrypts an `ASMIC1` reverse-mic packet using the active room's E2EE key
-     * and uploads it over the active Relay WSS socket (binary tag `0x02`).
-     * Returns `true` if queued to Relay WSS, `false` to fall back to LAN UDP.
+     * and sends it over the best cross-network route:
+     * 1) Verified P2P UDP pinhole (`"P2P E2EE"`), otherwise
+     * 2) Active Relay WSS socket (`"Relay E2EE"`).
+     * Returns the route label used, or `null` to fall back to direct LAN UDP.
      */
-    fun sendRelayMicPacket(rawMicPacket: ByteArray): Boolean {
-        val ws = activeWebSocket ?: return false
+    fun sendCrossNetMicPacket(rawMicPacket: ByteArray): String? {
         val h = nativeHandle.get()
-        if (h == 0L || !_stats.value.connected) return false
-        val sealed = runCatching { NativeCore.encryptMicPacket(h, rawMicPacket) }.getOrNull() ?: return false
-        return runCatching { ws.send(ByteString.of(*sealed)) }.getOrDefault(false)
+        if (h == 0L || !_stats.value.connected) return null
+        val puncher = activeP2pPuncher
+        val ws = activeWebSocket
+        if (puncher == null && ws == null) return null
+        val sealed = runCatching { NativeCore.encryptMicPacket(h, rawMicPacket) }.getOrNull() ?: return null
+        if (puncher?.sendRawPacket(sealed) == true) {
+            return "P2P E2EE"
+        }
+        if (ws != null && runCatching { ws.send(ByteString.of(*sealed)) }.getOrDefault(false)) {
+            return "Relay E2EE"
+        }
+        return null
     }
 
     fun destroy() {
@@ -960,6 +972,7 @@ class AudioReceiverEngine(private val context: Context) {
             }
         )
         p2pPuncher = puncher
+        activeP2pPuncher = puncher
         scope.launch(Dispatchers.IO) {
             if (!isGenActive(myGen)) return@launch
             runCatching {
@@ -1007,6 +1020,7 @@ class AudioReceiverEngine(private val context: Context) {
         } finally {
             puncher.close()
             p2pPuncher = null
+            if (activeP2pPuncher === puncher) activeP2pPuncher = null
         }
     }
 

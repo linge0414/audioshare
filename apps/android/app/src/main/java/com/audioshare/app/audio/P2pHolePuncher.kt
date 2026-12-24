@@ -59,6 +59,18 @@ class P2pHolePuncher(
         return last > 0L && (android.os.SystemClock.elapsedRealtime() - last) < 4000L
     }
 
+    /** Sends an already E2EE-sealed reverse-mic packet directly over the verified P2P UDP hole. */
+    fun sendRawPacket(bytes: ByteArray): Boolean {
+        if (!running.get() || !p2pVerified.get() || !isAudioActive()) return false
+        val sock = socket ?: return false
+        val peer = verifiedPeer ?: return false
+        if (sock.isClosed) return false
+        return runCatching {
+            sock.send(DatagramPacket(bytes, bytes.size, peer))
+            true
+        }.getOrDefault(false)
+    }
+
     /** Opens local UDP socket, queries STUN, and returns `ControlMessage::P2pOffer` JSON. */
     fun startAndBuildOffer(): JSONObject {
         val sock = DatagramSocket(0)
