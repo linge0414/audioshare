@@ -26,6 +26,7 @@ object NativeCore {
     ): String
 
     external fun changeRoute(handle: Long, targetMs: Int, ordered: Boolean)
+    external fun encryptMicPacket(handle: Long, packet: ByteArray): ByteArray?
     external fun pushPacket(handle: Long, packet: ByteArray, length: Int): Boolean
     external fun pullPcmFrame(handle: Long): ByteArray?
     external fun getMetricsJson(handle: Long): String

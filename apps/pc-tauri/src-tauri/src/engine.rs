@@ -14,8 +14,9 @@ use audioshare_p2p::{
 };
 use audioshare_protocol::{
     AudioPreset, AudioStreamSpec, ControlMessage, P2pCandidateKind, RelayControlEnvelope,
-    RelayEvent, RELAY_BINARY_AUDIO_TAG,
+    RelayEvent, RELAY_BINARY_AUDIO_TAG, RELAY_BINARY_MIC_TAG,
 };
+use crate::mic_rx::SharedMicSink;
 use audioshare_win_audio::{
     start_loopback_capture_f32, start_process_loopback_capture_f32, AudioCaptureHandle,
 };
@@ -143,6 +144,7 @@ struct SharedHostState {
     bytes_sent: AtomicU64,
     bitrate_kbps_x10: AtomicU64,
     waveform: std::sync::Mutex<[u8; 20]>,
+    mic_sink: SharedMicSink,
 }
 
 pub struct ActiveSession {
@@ -161,7 +163,7 @@ pub struct ActiveSession {
 }
 
 impl ActiveSession {
-    pub async fn start(cfg: StartStreamConfig) -> Result<Self, String> {
+    pub async fn start(cfg: StartStreamConfig, mic_sink: SharedMicSink) -> Result<Self, String> {
         let preset_enum = parse_preset(&cfg.preset);
         let initial_spec = preset_enum.spec();
         let capture_chunk_ms = initial_spec.frame_duration_ms.min(BASE_CAPTURE_MS);
@@ -346,6 +348,7 @@ impl ActiveSession {
             bytes_sent: AtomicU64::new(0),
             bitrate_kbps_x10: AtomicU64::new(0),
             waveform: std::sync::Mutex::new([0u8; 20]),
+            mic_sink,
         });
 
         // Background UDP demuxer: handles STUN responses + P2P hole-punch PING/PONG on shared socket.
@@ -1067,6 +1070,17 @@ fn spawn_relay_task(
                                 match maybe_in {
                                     Some(Ok(Message::Text(text))) => {
                                         handle_relay_msg(&text, &state, &ctrl_tx).await;
+                                    }
+                                    Some(Ok(Message::Binary(data))) => {
+                                        if data.first().copied() == Some(RELAY_BINARY_MIC_TAG) {
+                                            if let Ok(plain) = state.room_key.open_mic_packet(&data[1..]) {
+                                                if let Ok(g) = state.mic_sink.lock() {
+                                                    if let Some(tx) = g.as_ref() {
+                                                        let _ = tx.try_send(("Relay (E2EE)".to_string(), plain));
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                     Some(Ok(Message::Ping(p))) => {
                                         let _ = ctrl_tx.try_send(Message::Pong(p));

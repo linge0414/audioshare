@@ -3,7 +3,9 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use audioshare_protocol::{RelayControlEnvelope, RelayEvent, RELAY_BINARY_AUDIO_TAG};
+use audioshare_protocol::{
+    RelayControlEnvelope, RelayEvent, RELAY_BINARY_AUDIO_TAG, RELAY_BINARY_MIC_TAG,
+};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -320,11 +322,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<RelayState>, room_id: Strin
         };
         match msg {
             Message::Binary(data) => {
-                // Only Host can fan-out encrypted binary audio frames (tag = 0x01) to all Clients.
-                if is_host
-                    && data.len() <= MAX_AUDIO_FRAME_BYTES
-                    && data.first().copied() == Some(RELAY_BINARY_AUDIO_TAG)
-                {
+                if data.len() > MAX_AUDIO_FRAME_BYTES {
+                    continue;
+                }
+                let tag = data.first().copied();
+                // Host -> Clients: fan-out encrypted downlink audio frames (tag = 0x01).
+                if is_host && tag == Some(RELAY_BINARY_AUDIO_TAG) {
                     let rooms = state.rooms.read().await;
                     if let Some(room) = rooms.get(&room_id) {
                         if !room.owns_host(&out_tx) {
@@ -333,6 +336,14 @@ async fn handle_socket(socket: WebSocket, state: Arc<RelayState>, room_id: Strin
                         for client_tx in room.clients.values() {
                             // Drop on backpressure so one slow mobile client never stalls others.
                             let _ = client_tx.audio.try_send(Message::Binary(data.clone()));
+                        }
+                    }
+                } else if !is_host && tag == Some(RELAY_BINARY_MIC_TAG) {
+                    // Client -> Host: forward encrypted reverse-mic uplink frame (tag = 0x02).
+                    let rooms = state.rooms.read().await;
+                    if let Some(room) = rooms.get(&room_id) {
+                        if let Some(host_tx) = &room.host {
+                            let _ = host_tx.audio.try_send(Message::Binary(data));
                         }
                     }
                 }
@@ -499,6 +510,12 @@ mod tests {
         let c2_bin = c2_ws.next().await.unwrap().unwrap().into_data();
         assert_eq!(c1_bin, audio_blob);
         assert_eq!(c2_bin, audio_blob);
+
+        // 5. Client 1 sends encrypted reverse-mic binary frame (tag 0x02) -> Host receives it!
+        let mic_blob = vec![RELAY_BINARY_MIC_TAG, 9, 8, 7, 6, 5];
+        c1_ws.send(TMsg::Binary(mic_blob.clone())).await.unwrap();
+        let host_mic = host_ws.next().await.unwrap().unwrap().into_data();
+        assert_eq!(host_mic, mic_blob);
 
         let (mut replacement, _) = connect_async(&host_url).await.unwrap();
         replacement.next().await.unwrap().unwrap();

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use audioshare_core::{PullStatus, ReceiverPipeline};
 use audioshare_crypto::{KeyExchangeSession, RoomAudioKey};
-use audioshare_protocol::{AudioStreamSpec, PROTOCOL_VERSION};
+use audioshare_protocol::{AudioStreamSpec, PROTOCOL_VERSION, RELAY_BINARY_MIC_TAG};
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
@@ -12,6 +12,7 @@ use serde::Serialize;
 
 struct AndroidSession {
     kex: KeyExchangeSession,
+    room_key: Option<RoomAudioKey>,
     pipeline: Option<ReceiverPipeline>,
     packet_scratch: Vec<i8>,
     pcm_scratch: Vec<u8>,
@@ -77,6 +78,7 @@ pub extern "system" fn Java_com_audioshare_app_core_NativeCore_createSession(
     let id = next_session_id();
     let session = Arc::new(Mutex::new(AndroidSession {
         kex: KeyExchangeSession::generate(),
+        room_key: None,
         pipeline: None,
         packet_scratch: Vec::new(),
         pcm_scratch: Vec::with_capacity(4096),
@@ -163,8 +165,9 @@ pub extern "system" fn Java_com_audioshare_app_core_NativeCore_configureSession(
             (None, "NONE".into())
         };
 
-        let pipeline = ReceiverPipeline::new_with_mode(spec, room_key, ordered_stream == JNI_TRUE)
+        let pipeline = ReceiverPipeline::new_with_mode(spec, room_key.clone(), ordered_stream == JNI_TRUE)
             .map_err(|e| e.to_string())?;
+        guard.room_key = room_key;
         guard.pipeline = Some(pipeline);
         Ok(format!("OK:{fp}"))
     })();
@@ -175,6 +178,42 @@ pub extern "system" fn Java_com_audioshare_app_core_NativeCore_configureSession(
     };
     match env.new_string(out) {
         Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_audioshare_app_core_NativeCore_encryptMicPacket(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    packet: JByteArray,
+) -> jbyteArray {
+    let Some(session) = get_session(handle) else {
+        return std::ptr::null_mut();
+    };
+    let len = env.get_array_length(&packet).unwrap_or(0);
+    if len <= 0 {
+        return std::ptr::null_mut();
+    }
+    let Ok(guard) = session.lock() else {
+        return std::ptr::null_mut();
+    };
+    let Some(room_key) = guard.room_key.as_ref() else {
+        return std::ptr::null_mut();
+    };
+    let mut plain_i8 = vec![0i8; len as usize];
+    if env.get_byte_array_region(&packet, 0, &mut plain_i8).is_err() {
+        return std::ptr::null_mut();
+    }
+    let Ok(sealed) = room_key.seal_mic_packet(bytemuck::cast_slice(&plain_i8)) else {
+        return std::ptr::null_mut();
+    };
+    let mut tagged = Vec::with_capacity(1 + sealed.len());
+    tagged.push(RELAY_BINARY_MIC_TAG);
+    tagged.extend_from_slice(&sealed);
+    match env.byte_array_from_slice(&tagged) {
+        Ok(arr) => arr.into_raw(),
         Err(_) => std::ptr::null_mut(),
     }
 }

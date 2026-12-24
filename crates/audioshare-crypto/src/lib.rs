@@ -261,6 +261,47 @@ impl RoomAudioKey {
             .map_err(|_| CryptoError::DecryptFailed)?;
         Ok(Self::from_bytes(key_id, key_bytes))
     }
+
+    /// Encrypts an `ASMIC1` reverse-mic packet for uplink over Relay WSS.
+    /// Uses a random 12-byte nonce + fixed AAD `"ASMIC1-E2EE"` so nonces never collide
+    /// with downlink audio frames or across multiple phones.
+    /// Output layout: `[nonce (12B) || ciphertext || tag (16B)]`.
+    pub fn seal_mic_packet(&self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let cipher = ChaCha20Poly1305::new((&self.key_bytes).into());
+        let mut nonce_bytes = [0u8; KEYWRAP_NONCE_LEN];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: plaintext,
+                    aad: b"ASMIC1-E2EE",
+                },
+            )
+            .map_err(|_| CryptoError::EncryptFailed)?;
+        let mut out = Vec::with_capacity(KEYWRAP_NONCE_LEN + ciphertext.len());
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&ciphertext);
+        Ok(out)
+    }
+
+    /// Decrypts a reverse-mic packet sealed with `seal_mic_packet`.
+    pub fn open_mic_packet(&self, sealed: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        if sealed.len() < KEYWRAP_NONCE_LEN + AEAD_TAG_LEN {
+            return Err(CryptoError::DecryptFailed);
+        }
+        let (nonce_bytes, ciphertext) = sealed.split_at(KEYWRAP_NONCE_LEN);
+        let cipher = ChaCha20Poly1305::new((&self.key_bytes).into());
+        cipher
+            .decrypt(
+                Nonce::from_slice(nonce_bytes),
+                Payload {
+                    msg: ciphertext,
+                    aad: b"ASMIC1-E2EE",
+                },
+            )
+            .map_err(|_| CryptoError::DecryptFailed)
+    }
 }
 
 #[cfg(test)]
@@ -323,5 +364,20 @@ mod tests {
         let sig = id.sign(msg);
         DeviceIdentity::verify(&id.public_key_bytes(), msg, &sig).unwrap();
         assert!(DeviceIdentity::verify(&id.public_key_bytes(), b"wrong", &sig).is_err());
+    }
+
+    #[test]
+    fn mic_packet_e2ee_roundtrip_and_tamper_rejected() {
+        let key = RoomAudioKey::generate(3);
+        let plain = b"ASMIC1\x00\x00\x00\x00\x01\x18hello-mic";
+        let mut sealed = key.seal_mic_packet(plain).unwrap();
+        assert_eq!(key.open_mic_packet(&sealed).unwrap(), plain);
+
+        let last = sealed.len() - 1;
+        sealed[last] ^= 0xFF;
+        assert!(key.open_mic_packet(&sealed).is_err());
+
+        let wrong_key = RoomAudioKey::generate(4);
+        assert!(wrong_key.open_mic_packet(&key.seal_mic_packet(plain).unwrap()).is_err());
     }
 }

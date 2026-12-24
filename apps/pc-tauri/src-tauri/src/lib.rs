@@ -8,7 +8,7 @@ use audioshare_win_audio::{
     VIRTUAL_AUDIO_DRIVER_URL,
 };
 use engine::{list_lan_interfaces, ActiveSession, HostStatusSnapshot, StartStreamConfig};
-use mic_rx::{idle_mic_status, MicReceiverHandle, MicStatusDto};
+use mic_rx::{idle_mic_status, new_shared_mic_sink, MicReceiverHandle, MicStatusDto, SharedMicSink};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -23,6 +23,7 @@ const AUTOSTART_VALUE_NAME: &str = "AudioShare";
 struct AppState {
     session: Arc<Mutex<Option<ActiveSession>>>,
     mic_session: Arc<Mutex<Option<MicReceiverHandle>>>,
+    mic_sink: SharedMicSink,
     last_config: Arc<Mutex<Option<StartStreamConfig>>>,
     src_submenu: Arc<std::sync::Mutex<Option<Submenu<tauri::Wry>>>>,
 }
@@ -128,7 +129,7 @@ async fn start_streaming(
     if let Some(prev) = guard.take() {
         prev.stop();
     }
-    let session = ActiveSession::start(config).await?;
+    let session = ActiveSession::start(config, state.mic_sink.clone()).await?;
     let snap = session.snapshot().await;
     *guard = Some(session);
     Ok(snap)
@@ -193,7 +194,7 @@ async fn start_mic_receiver(
     if let Some(prev) = guard.take() {
         prev.stop();
     }
-    let handle = MicReceiverHandle::start(p, device_index)?;
+    let handle = MicReceiverHandle::start(p, device_index, state.mic_sink.clone())?;
     let snap = handle.snapshot();
     *guard = Some(handle);
     Ok(snap)
@@ -375,6 +376,7 @@ fn acquire_single_instance_mutex() -> bool {
 #[cfg(windows)]
 fn spawn_global_hotkey_listener(
     session: Arc<Mutex<Option<ActiveSession>>>,
+    mic_sink: SharedMicSink,
     last_config: Arc<Mutex<Option<StartStreamConfig>>>,
 ) {
     #[repr(C)]
@@ -449,13 +451,14 @@ fn spawn_global_hotkey_listener(
                     HK_TOGGLE => {
                         let sess = session.clone();
                         let last = last_config.clone();
+                        let sink = mic_sink.clone();
                         tauri::async_runtime::spawn(async move {
                             let mut guard = sess.lock().await;
                             if let Some(prev) = guard.take() {
                                 prev.stop();
                                 tracing::info!("hotkey Ctrl+Alt+S -> stopped");
                             } else if let Some(cfg) = last.lock().await.clone() {
-                                if let Ok(active) = ActiveSession::start(cfg).await {
+                                if let Ok(active) = ActiveSession::start(cfg, sink).await {
                                     *guard = Some(active);
                                     tracing::info!("hotkey Ctrl+Alt+S -> started");
                                 }
@@ -496,6 +499,7 @@ pub fn run() {
         .manage(AppState {
             session: Arc::new(Mutex::new(None)),
             mic_session: Arc::new(Mutex::new(None)),
+            mic_sink: new_shared_mic_sink(),
             last_config: Arc::new(Mutex::new(None)),
             src_submenu: Arc::new(std::sync::Mutex::new(None)),
         })
@@ -503,7 +507,11 @@ pub fn run() {
             #[cfg(windows)]
             {
                 let st = app.state::<AppState>();
-                spawn_global_hotkey_listener(st.session.clone(), st.last_config.clone());
+                spawn_global_hotkey_listener(
+                    st.session.clone(),
+                    st.mic_sink.clone(),
+                    st.last_config.clone(),
+                );
             }
             let show_i = MenuItem::with_id(app, "show", "打开 AudioShare 面板", true, None::<&str>)?;
             let mute_i = MenuItem::with_id(
@@ -543,6 +551,7 @@ pub fn run() {
                         let last = st.last_config.clone();
                         let is_sys = eid == "src:system";
                         let target_pid = eid.strip_prefix("src:app:").and_then(|s| s.parse::<u32>().ok());
+                        let sink = st.mic_sink.clone();
                         tauri::async_runtime::spawn(async move {
                             let mut cfg = last.lock().await.clone().unwrap_or(StartStreamConfig {
                                 port: 19000,
@@ -569,7 +578,7 @@ pub fn run() {
                                 let _ = active
                                     .switch_source(cfg.source_mode, cfg.device_index, cfg.target_pid)
                                     .await;
-                            } else if let Ok(active) = ActiveSession::start(cfg).await {
+                            } else if let Ok(active) = ActiveSession::start(cfg, sink).await {
                                 *guard = Some(active);
                             }
                         });
@@ -596,6 +605,7 @@ pub fn run() {
                         let st = app.state::<AppState>();
                         let sess = st.session.clone();
                         let last = st.last_config.clone();
+                        let sink = st.mic_sink.clone();
                         tauri::async_runtime::spawn(async move {
                             let mut guard = sess.lock().await;
                             if let Some(prev) = guard.take() {
@@ -603,7 +613,7 @@ pub fn run() {
                             } else {
                                 let cfg_opt = last.lock().await.clone();
                                 if let Some(cfg) = cfg_opt {
-                                    if let Ok(active) = ActiveSession::start(cfg).await {
+                                    if let Ok(active) = ActiveSession::start(cfg, sink).await {
                                         *guard = Some(active);
                                     }
                                 }

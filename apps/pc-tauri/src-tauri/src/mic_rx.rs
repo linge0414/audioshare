@@ -19,6 +19,12 @@ pub struct MicStatusDto {
     pub sender_addr: String,
 }
 
+pub type SharedMicSink = Arc<Mutex<Option<std::sync::mpsc::SyncSender<(String, Vec<u8>)>>>>;
+
+pub fn new_shared_mic_sink() -> SharedMicSink {
+    Arc::new(Mutex::new(None))
+}
+
 pub struct MicReceiverHandle {
     port: u16,
     device_name: String,
@@ -28,16 +34,21 @@ pub struct MicReceiverHandle {
     packets_received: Arc<AtomicU64>,
     last_packet_ms: Arc<AtomicU64>,
     sender_addr: Arc<Mutex<String>>,
+    sink: SharedMicSink,
 }
 
 impl MicReceiverHandle {
-    pub fn start(port: u16, device_index: Option<usize>) -> Result<Self, String> {
+    pub fn start(port: u16, device_index: Option<usize>, sink: SharedMicSink) -> Result<Self, String> {
         let sock = UdpSocket::bind(format!("0.0.0.0:{port}"))
             .map_err(|e| format!("反向麦克风端口 {port} 绑定失败: {e}"))?;
-        sock.set_read_timeout(Some(Duration::from_millis(250)))
+        sock.set_read_timeout(Some(Duration::from_millis(80)))
             .map_err(|e| e.to_string())?;
 
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
+        let (relay_tx, relay_rx) = std::sync::mpsc::sync_channel::<(String, Vec<u8>)>(64);
+        if let Ok(mut g) = sink.lock() {
+            *g = Some(relay_tx);
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let muted = Arc::new(AtomicBool::new(false));
         let level = Arc::new(AtomicU8::new(0));
@@ -65,33 +76,40 @@ impl MicReceiverHandle {
                 }
             };
 
+            let handle_raw = |raw: &[u8], from_label: String| {
+                let Some(pkt) = parse_mic_packet(raw) else {
+                    return;
+                };
+                t_pkts.fetch_add(1, Ordering::Relaxed);
+                t_last.store(now_ms(), Ordering::Relaxed);
+                t_muted.store(pkt.muted, Ordering::Relaxed);
+                if let Ok(mut addr) = t_addr.lock() {
+                    *addr = from_label;
+                }
+                if pkt.muted {
+                    t_level.store(0, Ordering::Relaxed);
+                } else {
+                    let sum_sq: f32 = pkt.samples_f32.iter().map(|s| s * s).sum();
+                    let rms = if pkt.samples_f32.is_empty() {
+                        0.0
+                    } else {
+                        (sum_sq / pkt.samples_f32.len() as f32).sqrt()
+                    };
+                    let lvl = (rms * 320.0).min(100.0) as u8;
+                    t_level.store(lvl, Ordering::Relaxed);
+                    output.push_mono(&pkt.samples_f32, pkt.sample_rate);
+                }
+            };
+
             let mut buf = [0u8; 4096];
             while !t_stop.load(Ordering::Relaxed) {
+                // Drain any decrypted relay-mic packets first.
+                while let Ok((label, raw)) = relay_rx.try_recv() {
+                    handle_raw(&raw, label);
+                }
                 match sock.recv_from(&mut buf) {
                     Ok((len, from)) => {
-                        let Some(pkt) = parse_mic_packet(&buf[..len]) else {
-                            continue;
-                        };
-                        t_pkts.fetch_add(1, Ordering::Relaxed);
-                        t_last.store(now_ms(), Ordering::Relaxed);
-                        t_muted.store(pkt.muted, Ordering::Relaxed);
-                        if let Ok(mut addr) = t_addr.lock() {
-                            *addr = from.to_string();
-                        }
-                        if pkt.muted {
-                            t_level.store(0, Ordering::Relaxed);
-                        } else {
-                            let sum_sq: f32 =
-                                pkt.samples_f32.iter().map(|s| s * s).sum();
-                            let rms = if pkt.samples_f32.is_empty() {
-                                0.0
-                            } else {
-                                (sum_sq / pkt.samples_f32.len() as f32).sqrt()
-                            };
-                            let lvl = (rms * 320.0).min(100.0) as u8;
-                            t_level.store(lvl, Ordering::Relaxed);
-                            output.push_mono(&pkt.samples_f32, pkt.sample_rate);
-                        }
+                        handle_raw(&buf[..len], from.to_string());
                     }
                     Err(e)
                         if e.kind() == std::io::ErrorKind::WouldBlock
@@ -99,7 +117,7 @@ impl MicReceiverHandle {
                     {
                         let prev = t_level.load(Ordering::Relaxed);
                         if prev > 0 {
-                            t_level.store(prev.saturating_sub(15), Ordering::Relaxed);
+                            t_level.store(prev.saturating_sub(10), Ordering::Relaxed);
                         }
                     }
                     Err(_) => break,
@@ -121,6 +139,7 @@ impl MicReceiverHandle {
             packets_received,
             last_packet_ms,
             sender_addr,
+            sink,
         })
     }
 
@@ -150,6 +169,9 @@ impl MicReceiverHandle {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut g) = self.sink.lock() {
+            *g = None;
+        }
     }
 }
 

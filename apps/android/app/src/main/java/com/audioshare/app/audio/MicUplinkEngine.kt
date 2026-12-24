@@ -18,6 +18,7 @@ import kotlin.math.sqrt
 data class MicUplinkState(
     val running: Boolean = false,
     val muted: Boolean = false,
+    val viaRelay: Boolean = false,
     val level: Float = 0f,
     val error: String? = null,
 )
@@ -44,22 +45,30 @@ class MicUplinkEngine {
     private var worker: Thread? = null
 
     @SuppressLint("MissingPermission")
-    fun start(host: String, port: Int = DEFAULT_PORT) {
+    fun start(
+        host: String,
+        port: Int = DEFAULT_PORT,
+        relaySender: ((ByteArray) -> Boolean)? = null,
+    ) {
         stop()
         val cleanHost = host.trim()
-        if (cleanHost.isEmpty()) {
+        if (cleanHost.isEmpty() && relaySender == null) {
             _state.value = MicUplinkState(running = false, error = "请先配对 PC 或填写局域网 IP")
             return
         }
         running.set(true)
         muted = false
-        _state.value = MicUplinkState(running = true, muted = false, level = 0f, error = null)
+        _state.value = MicUplinkState(running = true, muted = false, viaRelay = false, level = 0f, error = null)
 
         worker = Thread({
             var recorder: AudioRecord? = null
             var socket: DatagramSocket? = null
             try {
-                val targetAddr = InetAddress.getByName(cleanHost)
+                val targetAddr = if (cleanHost.isNotEmpty()) {
+                    runCatching { InetAddress.getByName(cleanHost) }.getOrNull()
+                } else {
+                    null
+                }
                 val minBuf = AudioRecord.getMinBufferSize(
                     SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_MONO,
@@ -114,15 +123,18 @@ class MicUplinkEngine {
                     } else {
                         System.arraycopy(pcm, 0, pktBuf, HEADER_LEN, CHUNK_BYTES)
                     }
-                    runCatching {
-                        sock.send(DatagramPacket(pktBuf, pktBuf.size, targetAddr, port))
+                    val sentViaRelay = relaySender?.invoke(pktBuf) == true
+                    if (!sentViaRelay && targetAddr != null) {
+                        runCatching {
+                            sock.send(DatagramPacket(pktBuf, pktBuf.size, targetAddr, port))
+                        }
                     }
 
                     val now = android.os.SystemClock.elapsedRealtime()
                     if (now - lastUiAt >= 70L) {
                         lastUiAt = now
                         val lvl = if (isMuted) 0f else computeRms(pcm)
-                        _state.value = _state.value.copy(muted = isMuted, level = lvl)
+                        _state.value = _state.value.copy(muted = isMuted, viaRelay = sentViaRelay, level = lvl)
                     }
                 }
             } catch (e: Exception) {

@@ -441,6 +441,19 @@ class AudioReceiverEngine(private val context: Context) {
         onConnectionStateChanged?.invoke()
     }
 
+    /**
+     * Encrypts an `ASMIC1` reverse-mic packet using the active room's E2EE key
+     * and uploads it over the active Relay WSS socket (binary tag `0x02`).
+     * Returns `true` if queued to Relay WSS, `false` to fall back to LAN UDP.
+     */
+    fun sendRelayMicPacket(rawMicPacket: ByteArray): Boolean {
+        val ws = activeWebSocket ?: return false
+        val h = nativeHandle.get()
+        if (h == 0L || !_stats.value.connected) return false
+        val sealed = runCatching { NativeCore.encryptMicPacket(h, rawMicPacket) }.getOrNull() ?: return false
+        return runCatching { ws.send(ByteString.of(*sealed)) }.getOrDefault(false)
+    }
+
     fun destroy() {
         stop()
         scope.cancel()

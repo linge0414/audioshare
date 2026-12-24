@@ -544,7 +544,11 @@ class MainActivity : ComponentActivity() {
                             appLang = next
                             prefs.edit().putString("app_lang", next.name).apply()
                         },
-                        onStartMic = { host -> micEngine.start(host) },
+                        onStartMic = { host ->
+                            micEngine.start(host) { pkt ->
+                                boundService?.engine?.sendRelayMicPacket(pkt) == true
+                            }
+                        },
                         onStopMic = { micEngine.stop() },
                         onToggleMicMute = { micEngine.setMuted(!micState.muted) },
                         onThemeModeChange = { next ->
@@ -1334,6 +1338,7 @@ private fun AudioShareHomeScreen(
                                 text = when {
                                     micState.error != null -> micState.error
                                     micState.running && micState.muted -> strings.reverseMicMuted
+                                    micState.running && micState.viaRelay -> "${strings.reverseMicRunning} (Relay E2EE)"
                                     micState.running -> "${strings.reverseMicRunning} ($lanHost:19003)"
                                     else -> strings.reverseMicSub
                                 },
