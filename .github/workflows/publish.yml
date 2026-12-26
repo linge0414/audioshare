@@ -1,9 +1,15 @@
 name: Publish signed release
+
 on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       tag:
-        description: 已上传本地签名 APK 的草稿标签，例如 v0.4.2
+        description: 仅用于恢复已有完整草稿，例如 v0.8.5
         required: true
         type: string
 
@@ -13,55 +19,92 @@ concurrency: publish-${{ inputs.tag }}
 
 jobs:
   publish:
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    if: >-
+      (github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && github.ref_name == inputs.tag) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
     env:
       TAG: ${{ inputs.tag }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - name: Download exact assets from draft
+      - name: Find matching release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null
-          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
-            jq -e --arg tag "$TAG" '.[] | select(.draft and .tag_name == $tag)' > draft.json
-          jq -e '[.assets[].name] - ["SHA256SUMS.txt"] | sort == (["AudioShare.exe","AudioShare-Setup.exe","audioshare-pc-cli.exe","audioshare-relay-server.exe","audioshare-relay-server","audioshare-android.apk"] | sort)' draft.json
+          gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null
+          gh api "repos/$GH_REPO/releases?per_page=100" --paginate --slurp > releases.json
+          jq -e --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] |
+            if length == 0 then {} elif length == 1 and .[0].draft then .[0]
+            else error("Already published or ambiguous release") end' releases.json > draft.json
           mkdir assets
-          while read -r name; do
-            id=$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .id' draft.json)
-            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "assets/$name"
-            test -s "assets/$name"
-          done < <(jq -r '.assets[].name | select(. != "SHA256SUMS.txt")' draft.json)
-      - uses: actions/setup-java@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: github.event_name == 'push'
         with:
-          distribution: temurin
-          java-version: '17'
-      - uses: android-actions/setup-android@v3
-        with:
-          packages: build-tools;35.0.0
-          log-accepted-android-sdk-licenses: false
-      - name: Verify Android certificate and package
-        run: |
-          set -euo pipefail
-          tools="$ANDROID_HOME/build-tools/35.0.0"
-          apk=assets/audioshare-android.apk
-          "$tools/apksigner" verify --print-certs "$apk" | tee certificate.txt
-          grep -Fx 'Signer #1 certificate SHA-256 digest: ec51084ec29946127e72af385bbf3a8c5de58818fdc8ec41998ccfbefcdce328' certificate.txt
-          "$tools/aapt" dump badging "$apk" > package.txt
-          head -1 package.txt
-          grep -F "package: name='com.audioshare.app' " package.txt | grep -F "versionName='${TAG#v}'"
-      - name: Publish verified draft
+          pattern: '*-assets'
+          path: assets
+          merge-multiple: true
+      - name: Resume a complete draft
+        if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          cd assets
-          sha256sum * > SHA256SUMS.txt
+          jq -e '.draft' draft.json
+          for name in AudioShare.exe AudioShare-Setup.exe audioshare-pc-cli.exe audioshare-relay-server.exe audioshare-relay-server audioshare-android.apk; do
+            id=$(jq -er --arg name "$name" '.assets[] | select(.name == $name) | .id' draft.json)
+            gh api -H 'Accept: application/octet-stream' "repos/$GH_REPO/releases/assets/$id" > "assets/$name"
+          done
+      - name: Verify Android certificate and package
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          if [[ ! -x "$tools/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"
+          fi
+          apk=assets/audioshare-android.apk
+          "$tools/apksigner" verify --print-certs "$apk" > certificate.txt
+          grep -Fx 'Signer #1 certificate SHA-256 digest: ec51084ec29946127e72af385bbf3a8c5de58818fdc8ec41998ccfbefcdce328' certificate.txt
+          "$tools/aapt" dump badging "$apk" > package.txt
+          grep -F "package: name='com.audioshare.app' " package.txt | grep -F "versionName='${TAG#v}'"
+      - name: Upload missing files and publish only an exact match
+        working-directory: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          files=(AudioShare-Setup.exe AudioShare.exe audioshare-android.apk audioshare-pc-cli.exe audioshare-relay-server audioshare-relay-server.exe)
+          for file in "${files[@]}"; do test -s "$file"; done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
-          id=$(jq -r '.id' ../draft.json)
-          gh api "repos/$GITHUB_REPOSITORY/releases/$id" > ../current.json
-          jq -e --slurpfile original ../draft.json '.draft and .tag_name == $original[0].tag_name and ([.assets[] | {id,name,size}] == [$original[0].assets[] | {id,name,size}])' ../current.json
-          gh release upload "$TAG" SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
-          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false --jq .html_url
+          files+=(SHA256SUMS.txt)
+          check_tag() {
+            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+              test "$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)" = "$GITHUB_SHA"
+            fi
+          }
+          check_tag
+          if ! jq -e '.draft' ../draft.json >/dev/null; then
+            test "$GITHUB_EVENT_NAME" = push
+            gh release create "$TAG" --draft --verify-tag --generate-notes
+            gh api "repos/$GH_REPO/releases?per_page=100" --paginate --slurp |
+              jq -e --arg tag "$TAG" '[.[][] | select(.draft and .tag_name == $tag)] | select(length == 1) | .[0]' > ../draft.json
+          fi
+          id=$(jq -er '.id' ../draft.json)
+          for file in "${files[@]}"; do
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            printf '%s %s\n' "$file" "$digest" >> ../expected.txt
+            if jq -e --arg name "$file" 'any(.assets[]; .name == $name)' ../draft.json >/dev/null; then
+              jq -e --arg name "$file" --arg digest "$digest" 'any(.assets[]; .name == $name and .digest == $digest)' ../draft.json
+            else
+              gh release upload "$TAG" "$file"
+            fi
+          done
+          gh api "repos/$GH_REPO/releases/$id" > ../current.json
+          jq -e --arg tag "$TAG" '.draft and .tag_name == $tag and all(.assets[]; .state == "uploaded")' ../current.json
+          sort -o ../expected.txt ../expected.txt
+          jq -r '.assets[] | "\(.name) \(.digest)"' ../current.json | sort | diff -u ../expected.txt -
+          check_tag
+          gh api --method PATCH "repos/$GH_REPO/releases/$id" -F draft=false --jq .html_url

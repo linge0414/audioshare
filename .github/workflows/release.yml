@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     tags:
-      - 'v*'
+      - 'v*.*.*'
 
 permissions:
   contents: read
@@ -16,7 +16,18 @@ jobs:
   version:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a protected version tag from main
+        if: github.event_name == 'push'
+        env:
+          PROTECTED: ${{ github.ref_protected }}
+        run: |
+          set -euo pipefail
+          [[ "$PROTECTED" == true && "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
       - name: Check workspace, desktop and Android versions
         run: python3 .github/scripts/check-version.py
 
@@ -25,9 +36,9 @@ jobs:
     name: Build Windows Desktop & CLI
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: ./.github/actions/ui
       - name: Build Tauri app & NSIS installer
         working-directory: apps/pc-tauri
@@ -42,7 +53,7 @@ jobs:
           Copy-Item target/release/bundle/nsis/*-setup.exe release-assets/AudioShare-Setup.exe
           Copy-Item target/release/audioshare-pc-cli.exe release-assets/audioshare-pc-cli.exe
           Copy-Item target/release/audioshare-relay-server.exe release-assets/audioshare-relay-server.exe
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-assets
           if-no-files-found: error
@@ -53,11 +64,11 @@ jobs:
     name: Build Relay Server (Linux musl)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install musl-tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build static Linux relay binary
@@ -66,7 +77,7 @@ jobs:
         run: |
           mkdir -p release-assets
           cp target/x86_64-unknown-linux-musl/release/audioshare-relay-server release-assets/audioshare-relay-server
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-assets
           if-no-files-found: error
@@ -77,35 +88,66 @@ jobs:
     name: Build Android Release APK
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/android
       - name: Build unsigned APK
         working-directory: apps/android
         run: bash gradlew assembleRelease --no-daemon
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: unsigned-android
           if-no-files-found: error
           path: apps/android/app/build/outputs/apk/release/app-release-unsigned.apk
 
-  prepare-draft:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: write
-    needs: [checks, build-windows, build-relay-linux, build-android]
-    runs-on: ubuntu-latest
+  sign-android:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected
+    needs: [checks, build-android, build-windows, build-relay-linux]
+    runs-on: ubuntu-24.04
+    environment: production
+    permissions: {}
+    timeout-minutes: 10
     steps:
-      - uses: actions/download-artifact@v4
+      # Isolated runner: no checkout, Gradle, build caches or repository scripts.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: '*-assets'
-          path: artifacts
-          merge-multiple: true
-      - name: Create draft with desktop and relay binaries
-        working-directory: artifacts
-        env:
-          GH_TOKEN: ${{ github.token }}
+          name: unsigned-android
+          path: unsigned
+      - name: Check unsigned package and release version
         run: |
           set -euo pipefail
-          files=(AudioShare.exe AudioShare-Setup.exe audioshare-pc-cli.exe audioshare-relay-server.exe audioshare-relay-server)
-          for file in "${files[@]}"; do test -s "$file"; done
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes "${files[@]}"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          if [[ ! -x "$tools/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"
+          fi
+          "$tools/aapt" dump badging unsigned/app-release-unsigned.apk > package.txt
+          grep -F "package: name='com.audioshare.app' " package.txt | grep -F "versionName='${GITHUB_REF_NAME#v}'"
+      - name: Sign Android APK
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key=$(mktemp "$RUNNER_TEMP/android.XXXXXXXX")
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s' "$KEYSTORE" | base64 --decode > "$key"
+          unset KEYSTORE
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign \
+            --ks "$key" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD \
+            --v4-signing-enabled false --out audioshare-android.apk unsigned/app-release-unsigned.apk
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android-assets
+          path: audioshare-android.apk
+          if-no-files-found: error
+
+  publish:
+    needs: sign-android
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      tag: ${{ github.ref_name }}
