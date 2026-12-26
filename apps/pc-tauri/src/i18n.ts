@@ -8,6 +8,21 @@ export function detectDefaultLang(): Lang {
 
 export const STRINGS = {
   zh: {
+    dock: "靠近屏幕左右边缘自动收起",
+    dockHint: "拖到屏幕边缘松开，悬停显示控制，单击侧边条或按 Esc 恢复。",
+    miniMinimize: "最小化按钮切换到迷你模式",
+    windowBehavior: "窗口与悬浮控制",
+    miniMuted: "已静音", live: "推流中", micOn: "麦克风已开启",
+    streamPage: "推流", micPage: "麦克风", settingsPage: "设置",
+    pairHint: "用手机端「扫码」连接",
+    automation: "启动与连接",
+    stopToEdit: "停止推流后可修改连接参数。",
+    guide: "把手机用作电脑麦克风",
+    micSteps: [
+      "电脑选择 CABLE Input 并开启接收。只想试听时，可选择耳机。",
+      "手机打开「麦克风」，确认目标电脑后开启回传。",
+      "在通话软件中选择 CABLE Output 作为麦克风。虚拟设备需安装 VB-Cable。",
+    ],
     ready: "准备就绪",
     readySub: "Opus 低延迟 / 无损 PCM · 端到端加密",
     streaming: (n: number) => `推流中 · ${n} 台在线`,
@@ -84,6 +99,21 @@ export const STRINGS = {
     footerHotkeys: (v: string) => `AudioShare v${v} · Ctrl+Alt+M 静音 · Ctrl+Alt+S 推流`,
   },
   en: {
+    dock: "Auto-hide at the left or right edge",
+    dockHint: "Drag to either edge. Hover for controls. Click the tab or press Esc to restore.",
+    miniMinimize: "Use mini player on minimize",
+    windowBehavior: "Window & floating controls",
+    miniMuted: "Muted", live: "Live", micOn: "Mic on",
+    streamPage: "Audio", micPage: "Mic", settingsPage: "Settings",
+    pairHint: "Scan with AudioShare on your phone",
+    automation: "Startup & connections",
+    stopToEdit: "Stop streaming to edit connection settings.",
+    guide: "Use your phone as a microphone",
+    micSteps: [
+      "Choose CABLE Input and start receiving. For monitoring only, choose headphones.",
+      "Open Mic on your phone, check the destination and start sending.",
+      "Choose CABLE Output as the microphone in your call app. Virtual routing requires VB-Cable.",
+    ],
     ready: "Ready",
     readySub: "Low-latency Opus / Lossless PCM · E2EE",
     streaming: (n: number) => `Streaming · ${n} online`,

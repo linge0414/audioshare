@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { version as packageVersion } from "../package.json";
 import { invoke } from "@tauri-apps/api/core";
-import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+import { useWindowLayout } from "./useWindowLayout";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { QRCodeSVG } from "qrcode.react";
 import {
-  Activity,
+  AudioLines,
+  Settings2,
+  Dices,
+  Check,
   AlertTriangle,
   AppWindow,
   ArrowDownCircle,
@@ -108,9 +113,9 @@ interface HostStatus {
 }
 
 const PRESETS = [
-  { id: "low_latency", label: "低延迟", desc: "10ms · 96k" },
-  { id: "balanced", label: "均衡", desc: "20ms · 128k" },
-  { id: "relay_saver", label: "省流", desc: "20ms · 64k" },
+  { id: "low_latency", label: "presetLow", desc: "10ms · 96k" },
+  { id: "balanced", label: "presetBalanced", desc: "20ms · 128k" },
+  { id: "relay_saver", label: "presetSaver", desc: "20ms · 64k" },
 ] as const;
 
 const DEFAULT_UPDATE_URL =
@@ -223,12 +228,12 @@ export default function App() {
   const [status, setStatus] = useState<HostStatus | null>(null);
   const [waveform, setWaveform] = useState<number[]>(() => Array(20).fill(0));
 
-  const [miniMode, setMiniMode] = useState(false);
-  const [alwaysOnTop, setAlwaysOnTop] = useState(false);
-  const [qrExpanded, setQrExpanded] = useState<boolean>(
+
+  const [idleQrExpanded, setIdleQrExpanded] = useState<boolean>(
     () => localStorage.getItem("as_qr_expanded") !== "false"
   );
 
+  const [liveQrExpanded, setLiveQrExpanded] = useState(false);
   const [sourceMode, setSourceMode] = useState<"system" | "app">(() =>
     localStorage.getItem("as_source_mode") === "app" ? "app" : "system"
   );
@@ -248,7 +253,8 @@ export default function App() {
   const [selectedLanIp, setSelectedLanIp] = useState<string>("");
   const autoStartedRef = useRef(false);
 
-  const [showRelay, setShowRelay] = useState<boolean>(false);
+  const [page, setPage] = useState<"stream" | "mic" | "settings">("stream");
+  const contentRef = useRef<HTMLDivElement>(null);
   const [relayUrl, setRelayUrl] = useState<string>(() => localStorage.getItem("as_relay_url") || "");
   const [roomId, setRoomId] = useState<string>(() => localStorage.getItem("as_room_id") || randomRoomCode());
   const [relayKey, setRelayKey] = useState<string>(() => localStorage.getItem("as_relay_key") || "");
@@ -267,6 +273,12 @@ export default function App() {
 
   const [lang, setLang] = useState<Lang>(() => detectDefaultLang());
   const t = STRINGS[lang];
+  const player = useWindowLayout(appWindow, setErrorMsg);
+  const pages = [
+    { id: "stream", title: t.streamPage, icon: AudioLines },
+    { id: "mic", title: t.micPage, icon: Mic },
+    { id: "settings", title: t.settingsPage, icon: Settings2 },
+  ] as const;
   const [micStatus, setMicStatus] = useState<MicStatus>({
     running: false,
     port: 19003,
@@ -317,7 +329,7 @@ export default function App() {
       setCheckingUpdate(true);
       if (manual) setUpdateStatus("正在检查更新...");
       const endpoint = updateUrl.trim() || DEFAULT_UPDATE_URL;
-      const currentVer = status?.version || "0.8.4";
+      const currentVer = status?.version || packageVersion;
       try {
         const resp = await fetch(endpoint, {
           headers: { Accept: "application/vnd.github+json" },
@@ -471,12 +483,13 @@ export default function App() {
 
   // Smooth ~12fps waveform polling while streaming
   useEffect(() => {
-    if (!status?.running) {
+    if (!status?.running || player.mode === "folded") {
       setWaveform(Array(20).fill(0));
       return;
     }
     const timer = setInterval(async () => {
       try {
+        if (document.hidden) return;
         const bars = await invoke<number[]>("get_waveform");
         if (Array.isArray(bars) && bars.length > 0) {
           setWaveform(bars);
@@ -486,35 +499,7 @@ export default function App() {
       }
     }, 85);
     return () => clearInterval(timer);
-  }, [status?.running]);
-
-  const handleToggleMiniMode = async () => {
-    const next = !miniMode;
-    setMiniMode(next);
-    try {
-      if (next) {
-        await appWindow.setAlwaysOnTop(true);
-        setAlwaysOnTop(true);
-        await appWindow.setSize(new LogicalSize(320, 68));
-      } else {
-        await appWindow.setSize(new LogicalSize(480, 760));
-        await appWindow.setAlwaysOnTop(false);
-        setAlwaysOnTop(false);
-      }
-    } catch {
-      // ignore window resize error on restricted env
-    }
-  };
-
-  const handleTogglePin = async () => {
-    const next = !alwaysOnTop;
-    setAlwaysOnTop(next);
-    try {
-      await appWindow.setAlwaysOnTop(next);
-    } catch {
-      // ignore
-    }
-  };
+  }, [status?.running, player.mode]);
 
   const handleToggleStream = async () => {
     setBusy(true);
@@ -603,7 +588,7 @@ export default function App() {
   };
 
   const activeIp = selectedLanIp || status?.lanInterfaces?.[0]?.ip || "127.0.0.1";
-  const versionLabel = status?.version || "0.4.0";
+  const versionLabel = status?.version || packageVersion;
 
   const pairUri = useMemo(() => {
     const params = new URLSearchParams();
@@ -623,87 +608,69 @@ export default function App() {
 
   const isRunning = status?.running ?? false;
   const totalClients = (status?.localClients ?? 0) + (status?.relayClients ?? 0);
+  const hasListeners = totalClients > 0;
+  const qrExpanded = hasListeners ? liveQrExpanded : idleQrExpanded;
+  useEffect(() => {
+    if (!hasListeners) setLiveQrExpanded(false);
+  }, [hasListeners]);
 
   // Mini Floating Bar Mode
-  if (miniMode) {
+  const playerText = !isRunning ? t.standby : status?.muted ? t.miniMuted : t.live;
+  const playerDetail = isRunning ? `${totalClients} · ${status?.bitrateKbps.toFixed(0)} kbps` : "AudioShare";
+  const playerState = !isRunning ? "idle" : status?.muted ? "muted" : "playing";
+  if (player.mode === "folded") {
     return (
-      <div
-        data-tauri-drag-region
-        className="h-screen w-screen bg-slate-950/95 border border-slate-700/70 rounded-2xl px-3 flex items-center gap-2.5 select-none shadow-2xl"
-      >
-        <div
-          data-tauri-drag-region
-          className="flex items-center gap-2 min-w-0 flex-1 cursor-move"
-        >
-          <span
-            className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-              !isRunning
-                ? "bg-slate-600"
-                : status?.muted
-                  ? "bg-amber-400"
-                  : "bg-emerald-400 animate-pulse"
-            }`}
-          />
-          <WaveformCanvas
-            bars={waveform}
-            active={isRunning}
-            muted={status?.muted ?? false}
-            compact
-          />
-          <span className="text-[11px] font-mono text-slate-300 truncate">
-            {isRunning ? `${status?.bitrateKbps.toFixed(0)}k` : "待机"}
-          </span>
+      <button className={`edge-tab ${player.side} ${playerState}`}
+        onMouseEnter={player.enter} onMouseLeave={player.leave}
+        onClick={() => player.change("full")}
+        title={`${playerText} · ${playerDetail} · ${t.expandWin}`}>
+        <img src="/audioshare.svg" width={28} alt="AudioShare" />
+        <span className="player-dot" />
+        {micStatus.running ? <Mic size={16} aria-label={t.micOn} /> :
+          status?.muted ? <VolumeX size={16} /> : <AudioLines size={17} />}
+        <span className="text-[11px]">{totalClients}</span>
+      </button>
+    );
+  }
+
+  if (player.mode === "mini") {
+    return (
+      <div className={`mini-player ${playerState}`}
+        onMouseEnter={player.enter} onMouseLeave={player.leave}>
+        <div className="mini-grip" data-tauri-drag-region title={errorMsg || t.dockHint}>
+          <img src="/audioshare.svg" width={32} alt="" draggable={false} />
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 font-semibold text-[13px]">
+              <span className="player-dot" />{playerText}
+              {micStatus.running && <Mic size={13} className="text-emerald-300" aria-label={t.micOn} />}
+            </div>
+            <div className="text-[11px] truncate text-slate-300">{errorMsg || playerDetail}</div>
+          </div>
+          {isRunning && <WaveformCanvas bars={waveform} active muted={!!status?.muted} compact />}
         </div>
-
-        <button
-          onClick={handleToggleMute}
-          disabled={!isRunning}
-          className={`p-1.5 rounded-lg border transition cursor-pointer disabled:opacity-40 ${
-            status?.muted
-              ? "bg-amber-500/20 border-amber-500/50 text-amber-300"
-              : "bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800"
-          }`}
-          title="静音 (Ctrl+Alt+M)"
-        >
-          {status?.muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+        <button onClick={handleToggleMute} disabled={!isRunning} title={t.muteHint}>
+          {status?.muted ? <VolumeX size={17} /> : <Volume2 size={17} />}
         </button>
-
-        <button
-          onClick={handleToggleStream}
-          disabled={busy || (health !== null && !health.hasOutputDevice)}
-          className={`p-1.5 rounded-lg transition cursor-pointer disabled:opacity-40 ${
-            isRunning
-              ? "bg-rose-500/90 hover:bg-rose-500 text-white"
-              : "bg-blue-500 hover:bg-blue-400 text-white"
-          }`}
-          title={isRunning ? "停止推流 (Ctrl+Alt+S)" : "开始推流"}
-        >
-          {isRunning ? <Square className="w-3.5 h-3.5 fill-current" /> : <Play className="w-3.5 h-3.5 fill-current" />}
+        <button className={isRunning ? "stop" : "start"} onClick={handleToggleStream}
+          disabled={busy || (!isRunning && health !== null && !health.hasOutputDevice)}
+          title={isRunning ? t.stopStream : t.startStream}>
+          {isRunning ? <Square size={13} fill="currentColor" /> : <Play size={15} fill="currentColor" />}
         </button>
-
-        <button
-          onClick={handleToggleMiniMode}
-          className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:bg-slate-800 transition cursor-pointer"
-          title="展开主窗口"
-        >
-          <Maximize2 className="w-3.5 h-3.5" />
-        </button>
+        <button onClick={() => player.change("full")} title={t.expandWin + " (Esc)"}><Maximize2 size={16} /></button>
       </div>
     );
   }
 
   return (
-    <div className="h-screen overflow-hidden bg-gradient-to-b from-slate-950 via-[#090f1d] to-slate-950 text-slate-100 flex flex-col border border-slate-800/80">
+    <div className="studio h-screen overflow-hidden text-slate-100 flex flex-col border border-slate-800/80">
       {/* Custom Title Bar */}
       <div
         data-tauri-drag-region
-        className="h-10 px-3.5 flex items-center justify-between bg-slate-950/80 backdrop-blur border-b border-slate-800/70 select-none shrink-0"
+        className="titlebar h-11 px-3.5 flex items-center justify-between bg-slate-950/80 backdrop-blur border-b border-slate-800/70 select-none shrink-0"
       >
         <div data-tauri-drag-region className="flex items-center gap-2 min-w-0">
-          <div className="w-5 h-5 rounded-md bg-gradient-to-br from-blue-500 to-cyan-400 flex items-center justify-center">
-            <Activity className="w-3.5 h-3.5 text-white" />
-          </div>
-          <span data-tauri-drag-region className="text-xs font-semibold tracking-wide text-slate-100">
+          <img src="/audioshare.svg" alt="" width={26} height={26} draggable={false} className="shrink-0 pointer-events-none" />
+          <span data-tauri-drag-region className="text-sm font-semibold tracking-wide text-slate-100">
             AudioShare
           </span>
           <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-slate-800/90 text-slate-400 border border-slate-700/60">
@@ -720,44 +687,47 @@ export default function App() {
             {lang === "zh" ? "EN" : "中"}
           </button>
           <button
-            onClick={handleTogglePin}
+            onClick={player.togglePin}
             className={`p-1.5 rounded-lg transition cursor-pointer ${
-              alwaysOnTop
+              player.pinned
                 ? "text-sky-400 bg-sky-500/15"
                 : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/80"
             }`}
-            title={alwaysOnTop ? t.unpin : t.pin}
+            title={player.pinned ? t.unpin : t.pin}
           >
-            {alwaysOnTop ? <Pin className="w-3.5 h-3.5" /> : <PinOff className="w-3.5 h-3.5" />}
+            {player.pinned ? <Pin className="w-3.5 h-3.5" /> : <PinOff className="w-3.5 h-3.5" />}
           </button>
           <button
-            onClick={handleToggleMiniMode}
+            onClick={() => player.change("mini")}
             className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800/80 transition cursor-pointer"
-            title="迷你悬浮窗模式"
+            title={t.miniMode}
           >
             <Minimize2 className="w-3.5 h-3.5" />
           </button>
           <button
-            onClick={() => appWindow.minimize()}
+            onClick={() => player.miniOnMinimize ? player.change("mini") : appWindow.minimize()}
             className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800/80 transition cursor-pointer"
-            title="最小化"
+            title={player.miniOnMinimize ? t.miniMode : t.minimize}
           >
             <Minus className="w-3.5 h-3.5" />
           </button>
           <button
             onClick={() => appWindow.hide()}
             className="p-1.5 rounded-lg text-slate-400 hover:text-rose-300 hover:bg-rose-500/20 transition cursor-pointer"
-            title="隐藏至系统托盘"
+            title={t.hideTray}
           >
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
 
-      {/* Main Content */}
-      <div className="dashboard min-h-0 flex-1 overflow-y-auto p-3 flex flex-col gap-2.5">
-        {/* Control Hero Bar + Real-time Waveform */}
-        <div className="rounded-2xl bg-gradient-to-br from-sky-950/80 to-slate-900 border border-sky-900/70 p-3 flex flex-col gap-2 shadow-lg shadow-black/20">
+      <div className="console-header">
+        <section className="broadcast">
+          <svg aria-hidden="true" viewBox="0 0 460 120" preserveAspectRatio="none">
+            {Array.from({ length: 17 }, (_, i) => (
+              <path key={i} d={`M-10 ${93 + i * 2} C95 ${40 + i * 5},135 ${168 - i * 2},235 ${82 + i * 3} S355 ${-12 + i * 9},480 ${77 - i * 4}`} />
+            ))}
+          </svg>
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
               <div className="flex items-center gap-2">
@@ -770,7 +740,7 @@ export default function App() {
                         : "bg-emerald-400 animate-pulse"
                   }`}
                 />
-                <span className="text-sm font-semibold text-slate-100 truncate">
+                <span className="text-lg font-semibold text-slate-100">
                   {isRunning
                     ? status?.muted
                       ? t.mutedCount(totalClients)
@@ -778,9 +748,9 @@ export default function App() {
                     : t.ready}
                 </span>
               </div>
-              <p className="text-[11px] text-slate-400 mt-0.5 truncate">
+              <p className="text-xs text-slate-300 mt-1">
                 {isRunning
-                  ? `${status?.bitrateKbps.toFixed(1)} kbps · E2EE ${status?.roomFingerprint}`
+                  ? `${status?.bitrateKbps.toFixed(1)} kbps · E2EE`
                   : t.readySub}
               </p>
             </div>
@@ -801,11 +771,11 @@ export default function App() {
               )}
               <button
                 onClick={handleToggleStream}
-                disabled={busy || (health !== null && !health.hasOutputDevice)}
+                disabled={busy || (!isRunning && health !== null && !health.hasOutputDevice)}
                 className={`px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-1.5 transition cursor-pointer disabled:opacity-40 ${
                   isRunning
-                    ? "bg-rose-500/90 hover:bg-rose-500 text-white"
-                    : "bg-gradient-to-r from-blue-600 to-cyan-500 hover:from-blue-500 hover:to-cyan-400 text-white shadow-md shadow-blue-500/25"
+                    ? "bg-rose-400/15 hover:bg-rose-400/25 text-rose-200 border border-rose-300/30"
+                    : "bg-cyan-300 hover:bg-cyan-200 text-slate-950"
                 }`}
                 title={t.streamHint}
               >
@@ -820,8 +790,20 @@ export default function App() {
               <WaveformCanvas bars={waveform} active={isRunning} muted={status?.muted ?? false} />
             </div>
           )}
-        </div>
-
+        </section>
+        <nav className="page-switch">
+          {pages.map(({id, title, icon: Icon}) => (
+            <button key={id} aria-pressed={page === id} onClick={() => {
+              setPage(id);
+              contentRef.current?.scrollTo(0, 0);
+            }}>
+              <Icon size={16} />{title}
+              {id === "mic" && micStatus.running && <span className="size-2 rounded-full bg-emerald-400" />}
+            </button>
+          ))}
+        </nav>
+      </div>
+      <div ref={contentRef} className="dashboard min-h-0 flex-1 overflow-y-auto">
         {/* Auto-Update Banner */}
         {updateInfo && (
           <div className="rounded-xl bg-sky-500/15 border border-sky-500/40 px-3 py-2.5 text-xs text-sky-100 flex items-center justify-between gap-2">
@@ -929,286 +911,366 @@ export default function App() {
           </div>
         )}
 
-        {/* Collapsible QR Pairing Card */}
-        <div className="rounded-2xl bg-slate-900/90 border border-slate-800 overflow-hidden">
-          <button
-            onClick={() => {
-              const next = !qrExpanded;
-              setQrExpanded(next);
-              localStorage.setItem("as_qr_expanded", String(next));
-            }}
-            className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs hover:bg-slate-800/50 transition cursor-pointer"
-          >
-            <span className="flex items-center gap-2 text-slate-200 font-medium min-w-0">
-              <QrCode className="w-4 h-4 text-sky-400 shrink-0" />
-              <span className="truncate">{lang === "zh" ? "扫码配对" : "Pair via QR"}{!qrExpanded && ` · ${activeIp}:${port}`}</span>
-            </span>
-            <span className="flex items-center gap-1.5 text-[11px] text-slate-400 shrink-0">
-              {lang === "zh" ? (qrExpanded ? "收起" : "展开") : (qrExpanded ? "Hide" : "Show")}
-              {qrExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-            </span>
-          </button>
+        {page === "stream" && <>
+          {/* Collapsible QR Pairing Card */}
+          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 overflow-hidden">
+            <button
+              aria-expanded={qrExpanded}
+              onClick={() => {
+                const next = !qrExpanded;
+                if (hasListeners) {
+                  setLiveQrExpanded(next);
+                } else {
+                  setIdleQrExpanded(next);
+                  localStorage.setItem("as_qr_expanded", String(next));
+                }
+              }}
+              className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs hover:bg-slate-800/50 transition cursor-pointer"
+            >
+              <span className="flex items-center gap-2 text-slate-200 font-medium min-w-0">
+                <QrCode className="w-4 h-4 text-sky-400 shrink-0" />
+                <span className="truncate">{lang === "zh" ? "扫码配对" : "Pair via QR"}{!qrExpanded && ` · ${activeIp}:${port}`}</span>
+              </span>
+              <span className="flex items-center gap-1.5 text-[11px] text-slate-400 shrink-0">
+                {lang === "zh" ? (qrExpanded ? "收起" : "展开") : (qrExpanded ? "Hide" : "Show")}
+                {qrExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              </span>
+            </button>
 
-          {qrExpanded && (
-            <div className="px-3 pb-3 flex gap-3 items-center">
-              <div className="bg-white p-2 rounded-xl shrink-0 shadow-inner">
-                <QRCodeSVG value={pairUri} size={112} level="M" />
-              </div>
-              <div className="flex-1 min-w-0 flex flex-col gap-1.5 text-xs">
-                <div className="flex items-center gap-1.5 text-slate-300">
-                  <Wifi className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                  {status && status.lanInterfaces.length > 1 ? (
-                    <select
-                      value={activeIp}
-                      onChange={(e) => setSelectedLanIp(e.target.value)}
-                      className="bg-slate-800 border border-slate-700 rounded-md px-1.5 py-0.5 text-[11px] text-slate-100 max-w-full truncate"
-                    >
-                      {status.lanInterfaces.map((ifc) => (
-                        <option key={ifc.ip} value={ifc.ip}>
-                          {ifc.ip}:{port} ({ifc.name})
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <span className="font-mono text-[11px] truncate">
-                      {activeIp}:{port}
-                    </span>
-                  )}
+            {qrExpanded && (
+              <div className="pair-layout px-4 pb-4 flex gap-4 items-center">
+                <div className="bg-white p-2 rounded-xl shrink-0 shadow-inner">
+                  <QRCodeSVG value={pairUri} size={116} level="M" />
                 </div>
+                <div className="flex-1 min-w-0 flex flex-col gap-2 text-xs">
+                  <p className="text-slate-200 font-medium">{t.pairHint}</p>
+                  <div className="flex items-center gap-1.5 text-slate-300">
+                    <Wifi className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    {status && status.lanInterfaces.length > 1 ? (
+                      <select
+                        aria-label="IP"
+                        value={activeIp}
+                        onChange={(e) => setSelectedLanIp(e.target.value)}
+                        className="bg-slate-800 border border-slate-700 rounded-md px-1.5 py-0.5 text-[11px] text-slate-100 max-w-full truncate"
+                      >
+                        {status.lanInterfaces.map((ifc) => (
+                          <option key={ifc.ip} value={ifc.ip}>
+                            {ifc.ip}:{port} ({ifc.name})
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span className="font-mono text-[11px] truncate">
+                        {activeIp}:{port}
+                      </span>
+                    )}
+                  </div>
 
-                <div className="flex items-center gap-1.5 text-slate-400 text-[11px]">
-                  <Usb className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                  <span>
-                    {isRunning
-                      ? status?.adbEnabled
-                        ? "USB 自动隧道已就绪"
-                        : "未检测到 ADB"
-                      : "插线自动建立 ADB 隧道"}
-                  </span>
-                </div>
-
-                {isRunning && (
-                  <div className="flex items-center gap-1.5 text-emerald-300 text-[11px]">
-                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                    <span className="font-mono truncate">
-                      Key {status?.roomFingerprint}
+                  <div className="flex items-center gap-1.5 text-slate-400 text-[11px]">
+                    <Usb className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                    <span>
+                      {isRunning
+                        ? status?.adbEnabled
+                          ? t.adbReady
+                          : t.adbMissing
+                        : t.adbHint}
                     </span>
                   </div>
-                )}
 
-                {status?.relayEnabled && (
-                  <div className="flex items-center gap-1.5 text-violet-300 text-[11px]">
-                    <Globe className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate">
-                      {status.relayConnected
-                        ? status.p2pClients > 0
-                          ? `中继在线 · P2P直连 ${status.p2pClients} 台`
-                          : `中继在线 (${status.roomId})`
-                        : "中继重连中..."}
-                    </span>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Connected Clients List with Connection Quality */}
-        {isRunning && status && status.clients && status.clients.length > 0 && (
-          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3 flex flex-col gap-1.5">
-            <div className="text-[11px] font-medium text-slate-400 flex items-center gap-1.5">
-              <Smartphone className="w-3.5 h-3.5 text-emerald-400" />
-              已连接设备 ({status.clients.length})
-            </div>
-            {status.clients.map((c) => {
-              const qColor =
-                c.quality === "good"
-                  ? "bg-emerald-400"
-                  : c.quality === "fair"
-                    ? "bg-amber-400"
-                    : "bg-rose-400";
-              const qLabel =
-                c.quality === "good" ? "良好" : c.quality === "fair" ? "一般" : "较弱";
-              return (
-                <div
-                  key={c.id}
-                  className="flex items-center justify-between gap-2 bg-slate-950/80 border border-slate-800/80 rounded-xl px-2.5 py-1.5 text-xs"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className={`w-2 h-2 rounded-full shrink-0 ${qColor}`} title={`连接质量: ${qLabel}`} />
-                      <span className="text-slate-100 truncate font-medium">{c.deviceName}</span>
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 shrink-0">
-                        {qLabel}
+                  {isRunning && (
+                    <div className="flex items-center gap-1.5 text-emerald-300 text-[11px]">
+                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                      <span className="font-mono truncate">
+                        Key {status?.roomFingerprint}
                       </span>
                     </div>
-                    <div className="text-[10px] text-slate-400 truncate mt-0.5">
-                      {c.channel}
-                      {c.rttMs !== null ? ` · RTT ${c.rttMs}ms` : ""} · 抖动 {c.jitterMs}ms · 丢包 {c.lostPackets} · {c.addr}
+                  )}
+
+                  {status?.relayEnabled && (
+                    <div className="flex items-center gap-1.5 text-violet-300 text-[11px]">
+                      <Globe className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">
+                        {status.relayConnected
+                          ? status.p2pClients > 0
+                            ? t.relayP2p(status.p2pClients)
+                            : t.relayOnline(status.roomId)
+                          : t.relayReconnect}
+                      </span>
                     </div>
-                  </div>
-                  <button
-                    onClick={() => handleKickClient(c.id)}
-                    className="p-1 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 transition cursor-pointer"
-                    title="断开该设备"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        {/* Audio Source Section */}
-        <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3 flex flex-col gap-2">
-          <div className="flex items-center justify-between">
-            <div className="flex gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800">
-              <button
-                onClick={() => handleHotSwitchSource("system", selectedDevice, selectedPid)}
-                className={`px-2.5 py-1 rounded-lg text-xs flex items-center gap-1.5 transition cursor-pointer ${
-                  sourceMode === "system" ? "bg-slate-800 text-white font-medium" : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                <Speaker className="w-3.5 h-3.5" /> 系统全局
-              </button>
-              <button
-                onClick={() => handleHotSwitchSource("app", selectedDevice, selectedPid ?? apps[0]?.pid ?? null)}
-                className={`px-2.5 py-1 rounded-lg text-xs flex items-center gap-1.5 transition cursor-pointer ${
-                  sourceMode === "app" ? "bg-slate-800 text-white font-medium" : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                <AppWindow className="w-3.5 h-3.5" /> 单应用采集
-              </button>
-            </div>
-
-            <button
-              onClick={refreshAudioMeta}
-              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition cursor-pointer"
-              title="刷新设备与应用列表（同步更新托盘菜单）"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-            </button>
-          </div>
-
-          {sourceMode === "system" ? (
-            <select
-              value={selectedDevice === null ? "" : String(selectedDevice)}
-              onChange={(e) =>
-                handleHotSwitchSource(
-                  "system",
-                  e.target.value === "" ? null : Number(e.target.value),
-                  selectedPid
-                )
-              }
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-100"
-            >
-              <option value="">跟随 Windows 默认输出设备（热插拔自动跟随）</option>
-              {devices.map((d) => (
-                <option key={d.index} value={d.index}>
-                  {d.isDefault ? "★ " : ""}
-                  {d.name} ({d.sampleRate} Hz)
-                </option>
-              ))}
-            </select>
-          ) : apps.length > 0 ? (
-            <select
-              value={selectedPid === null ? "" : String(selectedPid)}
-              onChange={(e) =>
-                handleHotSwitchSource("app", selectedDevice, Number(e.target.value))
-              }
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-100"
-            >
-              {apps.map((a) => (
-                <option key={a.pid} value={a.pid}>
-                  {a.isActive ? "[播放中] " : "[空闲] "}
-                  {a.name} (PID {a.pid})
-                </option>
-              ))}
-            </select>
-          ) : (
-            <div className="text-xs text-slate-400 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2">
-              未发现活跃音频应用，请先播放声音后点右上角刷新。
-            </div>
-          )}
-        </div>
-
-        {/* Reverse Microphone Card (Phone -> PC) */}
-        <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3 flex flex-col gap-2">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              {micStatus.running ? (
-                micStatus.muted ? (
-                  <MicOff className="w-4 h-4 text-amber-400 shrink-0" />
-                ) : (
-                  <Mic className="w-4 h-4 text-emerald-400 shrink-0" />
-                )
-              ) : (
-                <Mic className="w-4 h-4 text-slate-400 shrink-0" />
-              )}
-              <div className="min-w-0">
-                <div className="text-xs font-medium text-slate-200 truncate">
-                  {t.reverseMic}
-                </div>
-                <div className="text-[11px] text-slate-400 break-words">
-                  {micStatus.running
-                    ? micStatus.active
-                      ? micStatus.muted
-                        ? t.micMuted
-                        : t.micActive(micStatus.senderAddr, micStatus.packetsReceived)
-                      : t.micListening(micStatus.port)
-                    : t.micOutputDev}
+                  )}
                 </div>
               </div>
-            </div>
-
-            <button
-              onClick={handleToggleMic}
-              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium shrink-0 transition cursor-pointer ${
-                micStatus.running
-                  ? "bg-rose-500/20 border border-rose-500/50 text-rose-200 hover:bg-rose-500/30"
-                  : "bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 border border-sky-500/40"
-              }`}
-            >
-              {micStatus.running ? t.micStop : t.micStart}
-            </button>
+            )}
           </div>
 
-          <select
-            disabled={micStatus.running}
-            value={micDevice === null ? "" : String(micDevice)}
-            onChange={(e) => {
-              const v = e.target.value === "" ? null : Number(e.target.value);
-              setMicDevice(v);
-              localStorage.setItem("as_mic_device", v === null ? "" : String(v));
-            }}
-            className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-100 disabled:opacity-50"
-          >
-            <option value="">{t.micDefaultOut}</option>
-            {devices.map((d) => (
-              <option key={d.index} value={d.index}>
-                {d.name}
-              </option>
-            ))}
-          </select>
-
-          {micStatus.running && (
-            <div className="h-1.5 w-full rounded-full bg-slate-950 overflow-hidden">
-              <div
-                className="h-full bg-gradient-to-r from-emerald-500 to-cyan-400 transition-all duration-100"
-                style={{ width: `${micStatus.muted ? 0 : micStatus.level}%` }}
-              />
+          {/* Connected Clients List with Connection Quality */}
+          {isRunning && status && status.clients && status.clients.length > 0 && (
+            <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3 flex flex-col gap-1.5">
+              <div className="text-[11px] font-medium text-slate-400 flex items-center gap-1.5">
+                <Smartphone className="w-3.5 h-3.5 text-emerald-400" />
+                {t.connectedDevices(status.clients.length)}
+              </div>
+              {status.clients.map((c) => {
+                const qColor =
+                  c.quality === "good"
+                    ? "bg-emerald-400"
+                    : c.quality === "fair"
+                      ? "bg-amber-400"
+                      : "bg-rose-400";
+                const qLabel =
+                  c.quality === "good" ? t.qGood : c.quality === "fair" ? t.qFair : t.qPoor;
+                return (
+                  <div
+                    key={c.id}
+                    className="flex items-center justify-between gap-2 bg-slate-950/80 border border-slate-800/80 rounded-xl px-2.5 py-1.5 text-xs"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className={`w-2 h-2 rounded-full shrink-0 ${qColor}`} title={`连接质量: ${qLabel}`} />
+                        <span className="text-slate-100 truncate font-medium">{c.deviceName}</span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 shrink-0">
+                          {qLabel}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-400 truncate mt-0.5">
+                        {c.channel}
+                        {c.rttMs !== null ? ` · RTT ${c.rttMs}ms` : ""} · {t.jitter} {c.jitterMs}ms · {t.lost} {c.lostPackets} · {c.addr}
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => handleKickClient(c.id)}
+                      className="p-1 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 transition cursor-pointer"
+                      title={t.kickDevice}
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
-        </div>
 
-        {/* Quality Preset & Local Options */}
-        <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3 flex flex-col gap-2">
-          <div className="flex items-center justify-between text-xs">
-            <span className="text-slate-300 font-medium">
-              {lang === "zh" ? "Opus 音质" : "Opus quality"}
-            </span>
-            <label className="flex items-center gap-1.5 text-slate-400 cursor-pointer">
+          {/* Audio Source Section */}
+          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3 flex flex-col gap-2">
+            <div className="flex items-center justify-between">
+              <div className="source-switch flex gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800">
+                <button
+                  aria-pressed={sourceMode === "system"}
+                  onClick={() => handleHotSwitchSource("system", selectedDevice, selectedPid)}
+                  className={`px-2.5 py-1 rounded-lg text-xs flex items-center gap-1.5 transition cursor-pointer ${
+                    sourceMode === "system" ? "bg-slate-800 text-white font-medium" : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  <Speaker className="w-3.5 h-3.5" /> {t.sysGlobal}
+                </button>
+                <button
+                  aria-pressed={sourceMode === "app"}
+                  onClick={() => handleHotSwitchSource("app", selectedDevice, selectedPid ?? apps[0]?.pid ?? null)}
+                  className={`px-2.5 py-1 rounded-lg text-xs flex items-center gap-1.5 transition cursor-pointer ${
+                    sourceMode === "app" ? "bg-slate-800 text-white font-medium" : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  <AppWindow className="w-3.5 h-3.5" /> {t.perApp}
+                </button>
+              </div>
+
+              <button
+                onClick={refreshAudioMeta}
+                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition cursor-pointer"
+                title={t.refreshTitle}
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {sourceMode === "system" ? (
+              <select
+                aria-label={t.sysGlobal}
+                value={selectedDevice === null ? "" : String(selectedDevice)}
+                onChange={(e) =>
+                  handleHotSwitchSource(
+                    "system",
+                    e.target.value === "" ? null : Number(e.target.value),
+                    selectedPid
+                  )
+                }
+                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-100"
+              >
+                <option value="">{t.followDefault}</option>
+                {devices.map((d) => (
+                  <option key={d.index} value={d.index}>
+                    {d.isDefault ? "★ " : ""}
+                    {d.name} ({d.sampleRate} Hz)
+                  </option>
+                ))}
+              </select>
+            ) : apps.length > 0 ? (
+              <select
+                aria-label={t.perApp}
+                value={selectedPid === null ? "" : String(selectedPid)}
+                onChange={(e) =>
+                  handleHotSwitchSource("app", selectedDevice, Number(e.target.value))
+                }
+                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-100"
+              >
+                {apps.map((a) => (
+                  <option key={a.pid} value={a.pid}>
+                    {a.isActive ? "[播放中] " : "[空闲] "}
+                    {a.name} (PID {a.pid})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <div className="text-xs text-slate-400 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2">
+                {t.noApps}
+              </div>
+            )}
+          </div>
+
+          {/* Quality Preset & Local Options */}
+          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3 flex flex-col gap-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-slate-300 font-medium">
+                {lang === "zh" ? "Opus 音质" : "Opus quality"}
+              </span>
+              <span className="text-slate-400">{PRESETS.find((item) => item.id === preset)?.desc}</span>
+            </div>
+            <div className="presets grid grid-cols-3 gap-2">
+              {PRESETS.map((p) => (
+                <button
+                  key={p.id}
+                  aria-pressed={preset === p.id}
+                  onClick={() => handleHotSwitchPreset(p.id)}
+                  className={`rounded-xl border px-2.5 py-2 text-left transition cursor-pointer ${
+                    preset === p.id
+                      ? "bg-blue-500/15 border-blue-500 text-blue-200"
+                      : "bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700"
+                  }`}
+                >
+                  <div className="text-xs font-medium flex items-center justify-between">{t[p.label]}{preset === p.id && <Check size={15} />}</div>
+                  <div className="text-[11px] mt-1 opacity-85">{p.desc}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+
+        </>}
+        {page === "mic" && <>
+          {/* Reverse Microphone Card (Phone -> PC) */}
+          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-4 flex flex-col gap-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                {micStatus.running ? (
+                  micStatus.muted ? (
+                    <MicOff className="w-4 h-4 text-amber-400 shrink-0" />
+                  ) : (
+                    <Mic className="w-4 h-4 text-emerald-400 shrink-0" />
+                  )
+                ) : (
+                  <Mic className="w-4 h-4 text-slate-400 shrink-0" />
+                )}
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-slate-100">
+                    {t.reverseMic}
+                  </div>
+                  <div className="text-xs text-slate-400 break-words mt-1">
+                    {micStatus.running
+                      ? micStatus.active
+                        ? micStatus.muted
+                          ? t.micMuted
+                          : t.micActive(micStatus.senderAddr, micStatus.packetsReceived)
+                        : t.micListening(micStatus.port)
+                      : t.micOutputDev}
+                  </div>
+                </div>
+              </div>
+
+              <button
+                onClick={handleToggleMic}
+                className={`px-3 py-2 rounded-lg text-xs font-medium shrink-0 transition cursor-pointer ${
+                  micStatus.running
+                    ? "bg-rose-500/20 border border-rose-500/50 text-rose-200 hover:bg-rose-500/30"
+                    : "bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 border border-sky-500/40"
+                }`}
+              >
+                {micStatus.running ? t.micStop : t.micStart}
+              </button>
+            </div>
+
+            <select aria-label={t.micOutputDev}
+              disabled={micStatus.running}
+              value={micDevice === null ? "" : String(micDevice)}
+              onChange={(e) => {
+                const v = e.target.value === "" ? null : Number(e.target.value);
+                setMicDevice(v);
+                localStorage.setItem("as_mic_device", v === null ? "" : String(v));
+              }}
+              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-100 disabled:opacity-50"
+            >
+              <option value="">{t.micDefaultOut}</option>
+              {devices.map((d) => (
+                <option key={d.index} value={d.index}>
+                  {d.name}
+                </option>
+              ))}
+            </select>
+
+            {micStatus.running && (
+              <div className="h-2.5 w-full rounded-full bg-slate-950 overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-emerald-500 to-cyan-400 transition-all duration-100"
+                  style={{ width: `${micStatus.muted ? 0 : micStatus.level}%` }}
+                />
+              </div>
+            )}
+          </div>
+
+          <section className="mic-guide">
+            <h2>{t.guide}</h2>
+            <ol>{t.micSteps.map((step, index) => (
+              <li key={step}><span>{index + 1}</span>{step}</li>
+            ))}</ol>
+          </section>
+        </>}
+        {page === "settings" && <>
+          <section className="rounded-2xl settings-list p-4 text-sm">
+            <h2>{t.windowBehavior}</h2>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" checked={player.autoDock} onChange={event => player.setDock(event.target.checked)} />
+              {t.dock}
+            </label>
+            {player.autoDock && <p className="text-xs text-slate-400 pt-2">{t.dockHint}</p>}
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" checked={player.miniOnMinimize} onChange={event => player.setMinimize(event.target.checked)} />
+              {t.miniMinimize}
+            </label>
+          </section>
+          {/* Daily Automation Options */}
+          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 settings-list p-4 text-sm text-slate-200">
+            <h2>{t.automation}</h2>
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoBoot}
+                onChange={(e) => handleToggleAutoBoot(e.target.checked)}
+                className="accent-blue-500"
+              />
+              {t.autoBoot}
+            </label>
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoStartStream}
+                onChange={(e) => {
+                  const v = e.target.checked;
+                  setAutoStartStream(v);
+                  localStorage.setItem("as_autostream", String(v));
+                }}
+                className="accent-blue-500"
+              />
+              {t.autoStream}
+            </label>
+            <label className="flex items-center gap-1.5 cursor-pointer">
               <input
                 type="checkbox"
                 disabled={isRunning}
@@ -1216,73 +1278,23 @@ export default function App() {
                 onChange={(e) => setEnableAdb(e.target.checked)}
                 className="accent-blue-500"
               />
-              {lang === "zh" ? "自动 USB 隧道" : "Auto USB tunnel"}
+              {t.autoAdb}
             </label>
           </div>
-          <div className="grid grid-cols-3 gap-2">
-            {PRESETS.map((p) => (
-              <button
-                key={p.id}
-                onClick={() => handleHotSwitchPreset(p.id)}
-                className={`rounded-xl border px-2.5 py-2 text-left transition cursor-pointer ${
-                  preset === p.id
-                    ? "bg-blue-500/15 border-blue-500 text-blue-200"
-                    : "bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700"
-                }`}
-              >
-                <div className="text-xs font-medium">{p.label}</div>
-                <div className="text-[10px] opacity-75">{p.desc}</div>
-              </button>
-            ))}
-          </div>
-        </div>
 
-        {/* Daily Automation Options */}
-        <div className="rounded-2xl bg-slate-900/90 border border-slate-800 px-3.5 py-2.5 flex items-center justify-between text-xs text-slate-300">
-          <label className="flex items-center gap-1.5 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={autoBoot}
-              onChange={(e) => handleToggleAutoBoot(e.target.checked)}
-              className="accent-blue-500"
-            />
-            开机自启
-          </label>
-          <label className="flex items-center gap-1.5 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={autoStartStream}
-              onChange={(e) => {
-                const v = e.target.checked;
-                setAutoStartStream(v);
-                localStorage.setItem("as_autostream", String(v));
-              }}
-              className="accent-blue-500"
-            />
-            打开软件自动推流
-          </label>
-        </div>
-
-        {/* Public Relay Collapsible Section */}
-        <div className="rounded-2xl bg-slate-900/90 border border-slate-800 overflow-hidden">
-          <button
-            onClick={() => setShowRelay((v) => !v)}
-            className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs font-medium text-slate-300 hover:bg-slate-800/60 transition cursor-pointer"
-          >
-            <span className="flex items-center gap-1.5">
-              <Globe className="w-3.5 h-3.5 text-violet-400" />
-              {t.relayAdvanced}
-            </span>
-            {showRelay ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-          </button>
-
-          {showRelay && (
-            <div className="px-3.5 pb-3.5 pt-1 flex flex-col gap-2 text-xs border-t border-slate-800/80">
+          {/* Network and update settings */}
+          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 overflow-hidden">
+            <h2 className="flex items-center gap-2 p-4">
+              <Globe size={16} className="text-cyan-300" />{t.relayAdvanced}
+            </h2>
+            {isRunning && <p className="px-4 pb-3 text-xs text-amber-200">{t.stopToEdit}</p>}
+            <div className="px-3.5 pb-3.5 pt-3 flex flex-col gap-2 text-xs border-t border-slate-800/80">
               <div className="grid grid-cols-3 gap-2">
                 <div className="col-span-2">
-                  <label className="text-[10px] text-slate-400 block mb-1">中继 WSS 地址</label>
+                  <label htmlFor="relayUrl" className="text-[10px] text-slate-400 block mb-1">{t.relayAddr}</label>
                   <input
                     disabled={isRunning}
+                    id="relayUrl"
                     value={relayUrl}
                     onChange={(e) => setRelayUrl(e.target.value)}
                     placeholder="wss://relay.example.com/ws"
@@ -1290,10 +1302,11 @@ export default function App() {
                   />
                 </div>
                 <div>
-                  <label className="text-[10px] text-slate-400 block mb-1">本地端口</label>
+                  <label htmlFor="port" className="text-[10px] text-slate-400 block mb-1">{t.localPort}</label>
                   <input
                     disabled={isRunning}
                     type="number"
+                    id="port"
                     value={port}
                     onChange={(e) => setPort(Number(e.target.value) || 19000)}
                     className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
@@ -1303,10 +1316,11 @@ export default function App() {
 
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="text-[10px] text-slate-400 block mb-1">房间号</label>
+                  <label htmlFor="roomId" className="text-[10px] text-slate-400 block mb-1">{t.roomCode}</label>
                   <div className="flex gap-1">
                     <input
                       disabled={isRunning}
+                      id="roomId"
                       value={roomId}
                       onChange={(e) => setRoomId(e.target.value)}
                       className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-100 disabled:opacity-50"
@@ -1315,17 +1329,18 @@ export default function App() {
                       disabled={isRunning}
                       onClick={() => setRoomId(randomRoomCode())}
                       className="px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer disabled:opacity-50"
-                      title="随机房间号"
+                      title={t.randomRoom}
                     >
-                      🎲
+                      <Dices size={16} />
                     </button>
                   </div>
                 </div>
                 <div>
-                  <label className="text-[10px] text-slate-400 block mb-1">Access Key</label>
+                  <label htmlFor="relayKey" className="text-[10px] text-slate-400 block mb-1">Access Key</label>
                   <input
                     disabled={isRunning}
                     type="password"
+                    id="relayKey"
                     value={relayKey}
                     onChange={(e) => setRelayKey(e.target.value)}
                     placeholder="中继访问密钥"
@@ -1335,9 +1350,10 @@ export default function App() {
               </div>
 
               <div>
-                <label className="text-[10px] text-slate-400 block mb-1">自定义更新检查地址（选填，留空走 GitHub Release）</label>
+                <label htmlFor="updateUrl" className="text-[10px] text-slate-400 block mb-1">{t.customUpdateUrl}</label>
                 <div className="flex gap-1.5">
                   <input
+                    id="updateUrl"
                     value={updateUrl}
                     onChange={(e) => {
                       const v = e.target.value;
@@ -1352,7 +1368,7 @@ export default function App() {
                     disabled={checkingUpdate}
                     className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs shrink-0 cursor-pointer disabled:opacity-50"
                   >
-                    {checkingUpdate ? "检查中" : "检查更新"}
+                    {checkingUpdate ? t.checking : t.checkUpdate}
                   </button>
                 </div>
                 {updateStatus && (
@@ -1360,19 +1376,12 @@ export default function App() {
                 )}
               </div>
             </div>
-          )}
-        </div>
+          </div>
 
-        <div className="flex items-center justify-center gap-2 text-[10px] text-slate-500 mt-auto pt-1">
-          <span>{t.footerHotkeys(versionLabel)}</span>
-          <button
-            onClick={() => checkForUpdates(true)}
-            disabled={checkingUpdate}
-            className="text-sky-400/90 hover:text-sky-300 underline cursor-pointer disabled:opacity-50"
-          >
-            {t.checkUpdate}
-          </button>
-        </div>
+          <div className="flex items-center justify-center gap-2 text-[10px] text-slate-500 mt-auto pt-1">
+            <span>{t.footerHotkeys(versionLabel)}</span>
+          </div>
+        </>}
       </div>
     </div>
   );

@@ -35,20 +35,8 @@ git push origin v0.8.5
 gh workflow run publish.yml --ref main -f tag=v0.8.5
 ```
 
-## 本地签名与旧版草稿
-
-本地签名仅用于测试或恢复旧流程遗留的缺少 APK 的草稿。正常发版无需运行本机脚本。
+## 本地构建
 
 本地可在 `apps/android/keystore.properties` 配置 `storeFile`、`storePassword`、`keyAlias` 和 `keyPassword`。密钥文件路径相对于 `apps/android`。缺少配置时 `assembleRelease` 生成未签名 APK。对外发布必须沿用已有签名，否则用户无法覆盖安装。
-
-等待草稿创建完成。在已登录 GitHub CLI、配置好 Android 构建环境和本机签名的可信电脑上，检查草稿与工作区，保持 HEAD 对应发布标签。在仓库根目录执行一条命令：
-
-```bash
-python scripts/publish.py --publish
-```
-
-默认使用项目 Gradle Wrapper。若本地已有可信的 Gradle 8.11.1，可设置环境变量 `AUDIOSHARE_GRADLE` 指向其可执行文件。
-
-脚本核对远程标签、工作区和草稿，在独立目录重编 JNI，使用本机 Gradle 签名并核对证书、包名、版本。它只上传签名后的 APK，再从 main 触发 [Publish signed release](../.github/workflows/publish.yml)。GitHub 复核附件与签名，生成 SHA-256 清单并公开草稿。省略 `--publish` 只生成本地包，位于 `target/local-release/audioshare-android.apk`。
 
 两端更新检测读取 GitHub 最新正式 Release。请保留安装包的 `-Setup.exe` 和 `.apk` 后缀。发布工作流只分发文件，不登录或重启任何中继服务器。

@@ -16,10 +16,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.LinearGradient
-import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.Shader
+import android.graphics.drawable.Icon
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
@@ -58,13 +55,21 @@ class AudioShareService : Service() {
     val mic = MicUplinkEngine()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var micForeground = false
+    private var destroyed = false
+    private val refreshPlayback = Runnable { syncNotificationAndMediaSession() }
+
+    private fun scheduleRefresh() {
+        // The audio worker and the network thread may report the same transition.
+        mainHandler.removeCallbacks(refreshPlayback)
+        mainHandler.post(refreshPlayback)
+    }
 
     private fun foreground(text: String, playback: Boolean, recording: Boolean) {
         if (!playback && !recording) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             return
         }
-        val note = buildNotification(text, engine.stats.value.muted)
+        val note = buildNotification(text, engine.stats.value.muted, playback)
         if (Build.VERSION.SDK_INT >= 30) {
             val types = (if (playback) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0) or
                 (if (recording) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
@@ -80,6 +85,7 @@ class AudioShareService : Service() {
         try {
             micForeground = true
             foreground("麦克风已开启", engine.stats.value.running, true)
+            syncNotificationAndMediaSession()
             engine.startMic(mic, host) {
                 mainHandler.post {
                     if (micForeground && !mic.state.value.running) finishMic()
@@ -117,7 +123,8 @@ class AudioShareService : Service() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && engine.stats.value.running) {
                 engine.setMuted(true)
-                syncNotificationAndMediaSession(customText = "耳机已断开，已自动静音防止外放 · 点击恢复")
+                mainHandler.removeCallbacks(refreshPlayback)
+                syncNotificationAndMediaSession(customText = "耳机已断开，已自动静音防止外放")
             }
         }
     }
@@ -149,14 +156,9 @@ class AudioShareService : Service() {
         engine.setVolume(savedVol)
         val savedMicGain = prefs.getFloat("mic_gain", 1.0f)
         mic.setGain(savedMicGain)
-        engine.onFocusStateChanged = {
-            syncNotificationAndMediaSession()
-        }
-        engine.onConnectionStateChanged = {
-            syncNotificationAndMediaSession()
-        }
+        engine.onFocusStateChanged = { scheduleRefresh() }
+        engine.onConnectionStateChanged = { scheduleRefresh() }
         createNotificationChannel()
-        initMediaSession()
         registerNetworkCallback()
     }
 
@@ -181,6 +183,7 @@ class AudioShareService : Service() {
             }
             ACTION_TOGGLE_MUTE -> {
                 val cur = engine.stats.value
+                if (!cur.running) return START_NOT_STICKY
                 if (cur.pausedByFocus) {
                     engine.setMuted(false)
                     engine.resumeFromFocusLoss()
@@ -249,65 +252,48 @@ class AudioShareService : Service() {
     }
 
     private fun syncNotificationAndMediaSession(customText: String? = null) {
+        if (destroyed) return
+        mainHandler.removeCallbacks(refreshPlayback)
         val cur = engine.stats.value
         isRunning = cur.running
         isPausedByFocus = cur.pausedByFocus
         isMuted = cur.muted
         activeSubtitle = when {
             cur.connected -> cur.activeChannel
-            cur.running -> "正在连接..."
+            cur.running -> "正在连接…"
             else -> ""
         }
         requestTileRefresh()
-        if (!cur.running) return
+        if (!cur.running) {
+            releaseMediaSession()
+            return
+        }
         val paused = cur.muted || cur.pausedByFocus
-        val modeLabel = lastConfig?.mode?.label ?: cur.mode.label
-        val text = customText ?: when {
-            cur.pausedByFocus -> "已因其他应用暂停 · 点击恢复"
-            cur.muted -> "已静音 · 点击恢复"
-            cur.connected -> "正在收听 (${cur.activeChannel})"
-            else -> "正在接收 PC 音频 ($modeLabel)"
-        }
         val title = when {
-            cur.pausedByFocus -> "AudioShare 已暂停"
-            cur.muted -> "AudioShare 已静音"
-            else -> "AudioShare · ${cur.hostName.ifBlank { modeLabel }}"
+            cur.pausedByFocus -> "其他应用正在播放"
+            cur.muted -> "收听已静音"
+            !cur.connected -> "正在连接电脑…"
+            else -> "正在收听"
         }
-        updateMediaSessionState(isPlaying = !paused, title = title)
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIFICATION_ID, buildNotification(text, paused))
+        // Keep computer names, addresses and room codes off the lock screen.
+        val detail = listOfNotNull(
+            cur.activeChannel.takeIf { cur.connected },
+            "已加密".takeIf { cur.connected && cur.encrypted },
+            "麦克风开启".takeIf { micForeground }
+        ).joinToString(" · ").ifEmpty { "电脑音频" }
+        updateMediaSessionState(!paused, title, detail)
+        getSystemService(NotificationManager::class.java).notify(
+            NOTIFICATION_ID, buildNotification(customText ?: "$title · $detail", paused, true)
+        )
     }
 
     private fun createLockScreenArtwork(): Bitmap {
-        val size = 256
-        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bmp)
-        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = LinearGradient(
-                0f, 0f, size.toFloat(), size.toFloat(),
-                0xFF2563EB.toInt(), 0xFF06B6D4.toInt(),
-                Shader.TileMode.CLAMP
-            )
+        val bitmap = Bitmap.createBitmap(384, 384, Bitmap.Config.ARGB_8888)
+        getDrawable(R.drawable.ic_audioshare_brand)?.apply {
+            setBounds(0, 0, bitmap.width, bitmap.height)
+            draw(Canvas(bitmap))
         }
-        canvas.drawRoundRect(0f, 0f, size.toFloat(), size.toFloat(), 48f, 48f, bgPaint)
-        val wavePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFFFFFFFF.toInt()
-            style = Paint.Style.STROKE
-            strokeWidth = 14f
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-        val path = Path().apply {
-            moveTo(42f, 128f)
-            lineTo(74f, 128f)
-            lineTo(94f, 74f)
-            lineTo(128f, 182f)
-            lineTo(162f, 92f)
-            lineTo(182f, 128f)
-            lineTo(214f, 128f)
-        }
-        canvas.drawPath(path, wavePaint)
-        return bmp
+        return bitmap
     }
 
     private fun requestTileRefresh() {
@@ -360,10 +346,18 @@ class AudioShareService : Service() {
         activeSubtitle = "正在连接..."
         acquireWakeLock()
         registerNoisyReceiver()
-        updateMediaSessionState(isPlaying = true, title = "AudioShare · ${config.mode.label}")
-        foreground("正在接收 PC 音频 (${config.mode.label} · ${config.tuning.shortLabel()})", true, false)
+        if (mediaSession == null) initMediaSession()
+        foreground("正在连接电脑…", true, false)
         engine.start(config)
-        requestTileRefresh()
+        if (engine.stats.value.running) {
+            syncNotificationAndMediaSession()
+        } else {
+            // Preserve the engine's startup error for the activity.
+            unregisterNoisyReceiver()
+            releaseWakeLock()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            syncNotificationAndMediaSession()
+        }
     }
 
     fun stopStreaming() {
@@ -374,13 +368,18 @@ class AudioShareService : Service() {
         isRunning = false
         isPausedByFocus = false
         activeSubtitle = ""
-        updateMediaSessionState(isPlaying = false, title = "AudioShare 已停止")
+        mainHandler.removeCallbacks(refreshPlayback)
+        releaseMediaSession()
         releaseWakeLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
         requestTileRefresh()
     }
 
     override fun onDestroy() {
+        destroyed = true
+        engine.onConnectionStateChanged = null
+        engine.onFocusStateChanged = null
+        mainHandler.removeCallbacksAndMessages(null)
         micForeground = false
         mic.stop()
         unregisterNoisyReceiver()
@@ -390,63 +389,78 @@ class AudioShareService : Service() {
         activeSubtitle = ""
         requestTileRefresh()
         engine.destroy()
-        mediaSession?.release()
-        mediaSession = null
+        releaseMediaSession()
         releaseWakeLock()
         super.onDestroy()
     }
 
+    private fun openApp(): PendingIntent = PendingIntent.getActivity(
+        this, 0, Intent(this, MainActivity::class.java),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    )
+
+    private fun releaseMediaSession() {
+        val session = mediaSession ?: return
+        mediaSession = null
+        session.setPlaybackState(PlaybackState.Builder()
+            .setState(PlaybackState.STATE_STOPPED, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 0f)
+            .build())
+        session.setMetadata(null)
+        session.isActive = false
+        session.release()
+    }
+
     private fun initMediaSession() {
-        val session = MediaSession(this, "AudioShareMediaSession").apply {
+        mediaSession = MediaSession(this, "AudioShareMediaSession").apply {
+            setSessionActivity(openApp())
             setCallback(object : MediaSession.Callback() {
                 override fun onPlay() {
+                    if (!engine.stats.value.running) return
                     engine.setMuted(false)
-                    if (engine.stats.value.running) {
-                        engine.resumeFromFocusLoss()
-                        syncNotificationAndMediaSession()
-                    } else {
-                        lastConfig?.let { startStreaming(it) }
-                    }
-                }
-
-                override fun onPause() {
-                    engine.setMuted(true)
+                    if (engine.stats.value.pausedByFocus) engine.resumeFromFocusLoss()
                     syncNotificationAndMediaSession()
                 }
 
+                override fun onPause() {
+                    // Keep receiving live audio so resuming never replays stale audio.
+                    if (engine.stats.value.running) engine.setMuted(true)
+                }
+
                 override fun onStop() {
+                    if (!engine.stats.value.running) return
                     stopStreaming()
                     stopSelf()
                 }
+
+                override fun onCustomAction(action: String, extras: android.os.Bundle?) {
+                    when (action) {
+                        ACTION_STOP -> onStop()
+                        STOP_MIC -> if (micForeground) stopMic()
+                    }
+                }
             })
-            isActive = true
         }
-        mediaSession = session
     }
 
-    private fun updateMediaSessionState(isPlaying: Boolean, title: String) {
+    private fun updateMediaSessionState(isPlaying: Boolean, title: String, detail: String) {
+        if (mediaSession == null) initMediaSession()
         val session = mediaSession ?: return
-        val stateCode = if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
-        val state = PlaybackState.Builder()
-            .setActions(
-                PlaybackState.ACTION_PLAY or
-                    PlaybackState.ACTION_PAUSE or
-                    PlaybackState.ACTION_PLAY_PAUSE or
-                    PlaybackState.ACTION_STOP
-            )
-            .setState(stateCode, PlaybackState.PLAYBACK_POSITION_UNKNOWN, if (isPlaying) 1f else 0f)
-            .build()
-        session.setPlaybackState(state)
-        val subtitle = AudioShareService.activeSubtitle.ifBlank { "PC 无线音频" }
-        session.setMetadata(
-            MediaMetadata.Builder()
-                .putString(MediaMetadata.METADATA_KEY_TITLE, title)
-                .putString(MediaMetadata.METADATA_KEY_ARTIST, subtitle)
-                .putString(MediaMetadata.METADATA_KEY_ALBUM, "AudioShare E2EE")
-                .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, subtitle)
-                .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, lockScreenArt)
-                .build()
-        )
+        val code = if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
+        val playback = PlaybackState.Builder()
+            .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+                PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP)
+            .setState(code, PlaybackState.PLAYBACK_POSITION_UNKNOWN, if (isPlaying) 1f else 0f)
+            .addCustomAction(ACTION_STOP, "断开", R.drawable.ic_disconnect)
+        if (micForeground) playback.addCustomAction(STOP_MIC, "关闭麦克风", R.drawable.ic_mic_stop)
+        session.setPlaybackState(playback.build())
+        session.setMetadata(MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, detail)
+            .putString(MediaMetadata.METADATA_KEY_ALBUM, "AudioShare")
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, detail)
+            .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, lockScreenArt)
+            .build())
+        session.isActive = true
     }
 
     private fun acquireWakeLock() {
@@ -473,59 +487,39 @@ class AudioShareService : Service() {
         nm.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(contentText: String, isMuted: Boolean): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val muteIntent = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, AudioShareService::class.java).apply { action = ACTION_TOGGLE_MUTE },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val stopIntent = PendingIntent.getService(
-            this,
-            2,
-            Intent(this, AudioShareService::class.java).apply { action = ACTION_STOP },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
+    private fun buildNotification(contentText: String, paused: Boolean, playback: Boolean): Notification {
         val builder = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle(if (micForeground) "AudioShare · 麦克风已开启" else "AudioShare 运行中")
+            .setContentTitle(if (micForeground) "AudioShare · 麦克风已开启" else "AudioShare")
             .setContentText(contentText)
             .setSmallIcon(R.drawable.ic_qs_audioshare)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setOngoing(true)
-            .setContentIntent(openIntent)
-            .addAction(
-                Notification.Action.Builder(
-                    null,
-                    if (isMuted) "恢复声音" else "静音",
-                    muteIntent
-                ).build()
-            )
-            .addAction(
-                Notification.Action.Builder(
-                    null,
-                    "断开",
-                    stopIntent
-                ).build()
-            )
+            .setContentIntent(openApp())
 
-        if (micForeground) {
-            val off = PendingIntent.getService(this, 3,
-                Intent(this, AudioShareService::class.java).apply { action = STOP_MIC },
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-            builder.addAction(Notification.Action.Builder(null, "关闭麦克风", off).build())
+        fun control(id: Int, action: String, label: String, icon: Int) {
+            val intent = PendingIntent.getService(
+                this, id, Intent(this, AudioShareService::class.java).setAction(action),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            builder.addAction(Notification.Action.Builder(
+                Icon.createWithResource(this, icon), label, intent
+            ).build())
         }
-        mediaSession?.sessionToken?.let { token ->
-            builder.style = Notification.MediaStyle()
-                .setMediaSession(token)
-                .setShowActionsInCompactView(0, 1)
-                .apply { if (micForeground) setShowActionsInCompactView(0, 1, 2) }
+
+        if (playback) {
+            control(1, ACTION_TOGGLE_MUTE, if (paused) "恢复声音" else "静音",
+                if (paused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause)
+            control(2, ACTION_STOP, "断开", R.drawable.ic_disconnect)
+            mediaSession?.sessionToken?.let { token ->
+                builder.style = Notification.MediaStyle().setMediaSession(token).apply {
+                    if (micForeground) setShowActionsInCompactView(0, 1, 2)
+                    else setShowActionsInCompactView(0, 1)
+                }
+            }
         }
+        if (micForeground) control(3, STOP_MIC, "关闭麦克风", R.drawable.ic_mic_stop)
         return builder.build()
     }
 }

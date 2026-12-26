@@ -17,15 +17,23 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.compose.BackHandler
+import androidx.compose.runtime.SideEffect
+import androidx.core.view.WindowCompat
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.geometry.CornerRadius
@@ -82,7 +90,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -313,8 +320,14 @@ private fun buildAudioShareColorScheme(dark: Boolean, accent: AccentPreset): Col
     return if (dark) {
         darkColorScheme(
             primary = accent.secondary,
-            secondary = accent.primary,
+            secondary = accent.secondary,
+            onPrimary = Color(0xFF041324),
+            onSurface = Color(0xFFEDF4FC),
+            onSurfaceVariant = Color(0xFFBACADD),
+            outlineVariant = Color(0xFF293A51),
             primaryContainer = accent.containerDark,
+            secondaryContainer = accent.containerDark,
+            onSecondaryContainer = Color(0xFFF1F5F9),
             onPrimaryContainer = Color(0xFFF1F5F9),
             surface = Color(0xFF0B1120),
             surfaceVariant = Color(0xFF162032),
@@ -322,13 +335,24 @@ private fun buildAudioShareColorScheme(dark: Boolean, accent: AccentPreset): Col
         )
     } else {
         lightColorScheme(
-            primary = accent.primary,
-            secondary = accent.secondary,
+            primary = when (accent) {
+                AccentPreset.AMBER -> Color(0xFF9A5107)
+                AccentPreset.EMERALD -> Color(0xFF047857)
+                AccentPreset.INDIGO -> Color(0xFF4F46CE)
+                AccentPreset.BLUE -> Color(0xFF155FCC)
+            },
+            onPrimary = Color.White,
+            onSurface = Color(0xFF102139),
+            onSurfaceVariant = Color(0xFF495E77),
+            outlineVariant = Color(0xFFD4DEEA),
+            secondary = accent.primary,
             primaryContainer = accent.containerLight,
+            secondaryContainer = accent.containerLight,
+            onSecondaryContainer = Color(0xFF102139),
             onPrimaryContainer = Color(0xFF0F172A),
-            surface = Color(0xFFF8FAFC),
-            surfaceVariant = Color(0xFFE2E8F0),
-            background = Color(0xFFF8FAFC),
+            surface = Color(0xFFFFFFFF),
+            surfaceVariant = Color(0xFFE9EFF6),
+            background = Color(0xFFF4F7FC),
         )
     }
 }
@@ -507,6 +531,12 @@ class MainActivity : ComponentActivity() {
                 ThemeMode.LIGHT -> false
                 ThemeMode.DARK -> true
             }
+            SideEffect {
+                WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !useDark
+                    isAppearanceLightNavigationBars = !useDark
+                }
+            }
             MaterialTheme(colorScheme = buildAudioShareColorScheme(useDark, accentPreset)) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     val boundService by serviceBound.collectAsState()
@@ -622,7 +652,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         val eng = service?.engine ?: return
         val cur = eng.stats.value
-        if (cur.running && cur.pausedByFocus) {
+        if (cur.running && cur.pausedByFocus && !cur.muted) {
             eng.resumeFromFocusLoss()
         }
     }
@@ -707,7 +737,10 @@ private fun AudioShareHomeScreen(
     var discoveringLan by remember { mutableStateOf(false) }
     var discoveredPcs by remember { mutableStateOf<List<DiscoveredPc>>(emptyList()) }
     var showSettings by remember { mutableStateOf(false) }
-    var activeTab by remember { mutableIntStateOf(0) } // 0 = 首页, 1 = 统计
+    var page by rememberSaveable { mutableStateOf(DashboardPage.LISTEN) }
+    val listenScroll = rememberScrollState()
+    val micScroll = rememberScrollState()
+    val statsScroll = rememberScrollState()
     val bufferHistory = remember { mutableStateListOf<Float>() }
     val jitterHistory = remember { mutableStateListOf<Float>() }
     var editingScene by remember { mutableStateOf<SceneItem?>(null) }
@@ -882,595 +915,420 @@ private fun AudioShareHomeScreen(
 
     val isPaired = lanHost.isNotBlank() || (relayUrl.isNotBlank() && roomId.isNotBlank())
 
+    fun scanPc() {
+        val opts = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("请对准 PC 端 AudioShare 二维码")
+            setBeepEnabled(false)
+            setOrientationLocked(true)
+        }
+        qrLauncher.launch(opts)
+    }
+
+    BackHandler(enabled = page != DashboardPage.LISTEN && !showSettings) {
+        page = DashboardPage.LISTEN
+    }
+
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
-        containerColor = MaterialTheme.colorScheme.surface,
+        containerColor = MaterialTheme.colorScheme.background,
     ) { innerPadding ->
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            modifier = Modifier.fillMaxSize().padding(innerPadding).padding(top = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "AudioShare", style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f)
-                    )
-                    TextButton(onClick = { showSettings = true }) { Text(strings.settings) }
-                }
-                Text(
-                    text = buildString {
-                        append(
-                            if (stats.hostName.isNotBlank() && (stats.connected || stats.running)) {
-                                val state = if (stats.connected) strings.connectedPc else strings.statusConnecting
-                                "$state · ${stats.hostName}"
-                            } else if (roomId.isNotBlank()) {
-                                "已配对房间 · $roomId"
-                            } else if (lanHost.isNotBlank()) {
-                                "目标 PC · $lanHost"
-                            } else {
-                                "扫码配对电脑即可开始收听"
-                            }
-                        )
-                        if (pairedPcs.size > 1) append("  ▾")
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable(enabled = pairedPcs.isNotEmpty()) { showPcSwitcher = true }
-                        .padding(vertical = 2.dp),
+            val scroll = when (page) {
+                DashboardPage.LISTEN -> listenScroll
+                DashboardPage.MIC -> micScroll
+                DashboardPage.STATS -> statsScroll
+            }
+            Column(Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                DashboardHeader(
+                    page, { target ->
+                        if (page == target) coroutineScope.launch { scroll.animateScrollTo(0) }
+                        else page = target
+                    }, stats.connected, micState.running,
+                    strings.isEnglish, strings.settings, { showSettings = true },
                 )
             }
-
-            if (!stats.running) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedButton(
-                        onClick = { triggerLanDiscovery() },
-                        modifier = Modifier.weight(1f)
-                    ) { Text(strings.discover) }
-                    FilledTonalButton(
-                        onClick = {
-                            val opts = ScanOptions().apply {
-                                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                                setPrompt("请对准 PC 端 AudioShare 二维码")
-                                setBeepEnabled(false)
-                                setOrientationLocked(true)
-                            }
-                            qrLauncher.launch(opts)
-                        },
-                        modifier = Modifier.weight(1f)
-                    ) { Text(strings.scan) }
-                }
-            }
-
-            // Streamlined Tab Switch: 首页 / 统计
-            TabRow(
-                selectedTabIndex = activeTab,
-                containerColor = MaterialTheme.colorScheme.surface,
-                divider = {},
+            Column(
+                modifier = Modifier.weight(1f).widthIn(max = 640.dp).fillMaxWidth()
+                    .verticalScroll(scroll).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Tab(
-                    unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                    selected = activeTab == 0,
-                    onClick = { activeTab = 0 },
-                    text = { Text(strings.tabHome, fontWeight = if (activeTab == 0) FontWeight.SemiBold else FontWeight.Normal) }
-                )
-                Tab(
-                    unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                    selected = activeTab == 1,
-                    onClick = { activeTab = 1 },
-                    text = { Text(strings.tabStats, fontWeight = if (activeTab == 1) FontWeight.SemiBold else FontWeight.Normal) }
-                )
-            }
-
-            if (activeTab == 1) {
-                StatsDetailPage(
-                    stats = stats,
-                    bufferHistory = bufferHistory,
-                    jitterHistory = jitterHistory,
-                    appVersion = appVersion,
-                    coreVersion = coreVersion,
-                    checkingUpdate = checkingUpdate,
-                    updateStatus = updateStatus,
-                    onCheckUpdate = { triggerUpdateCheck(manual = true) },
-                )
-            } else {
-            updateInfo?.let { info ->
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "发现新版本 v${info.latestVersion}",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            if (info.notes.isNotBlank()) {
-                                Text(
-                                    text = info.notes.lineSequence().firstOrNull().orEmpty(),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            TextButton(onClick = {
-                                onIgnoreUpdate(info.latestVersion)
-                                updateInfo = null
-                            }) {
-                                Text("忽略")
-                            }
-                            Button(onClick = {
-                                val target = info.apkDownloadUrl ?: info.htmlUrl
-                                runCatching {
-                                    ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
-                                }
-                            }) {
-                                Text("更新")
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Hero Connection Card
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = if (stats.connected) {
-                        MaterialTheme.colorScheme.primaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
-                    }
-                )
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(10.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        when {
-                                            stats.pausedByFocus -> Color(0xFFF59E0B)
-                                            stats.connected -> Color(0xFF10B981)
-                                            stats.running -> Color(0xFFF59E0B)
-                                            else -> MaterialTheme.colorScheme.outline
-                                        }
-                                    )
-                            )
-                            Text(
-                                text = when {
-                                    stats.pausedByFocus -> strings.statusPausedFocus
-                                    stats.connected -> strings.statusListening
-                                    stats.running -> strings.statusConnecting
-                                    else -> strings.statusDisconnected
-                                },
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-
-                        if (stats.connected) {
-                            Surface(
-                                shape = RoundedCornerShape(50),
-                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.75f)
-                            ) {
-                                Text(
-                                    text = stats.activeChannel,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                            }
-                        }
-                    }
-
-                    Text(
-                        text = if (stats.connected) {
-                            "${selectedScene.title}  ·  ${"%.0f".format(stats.bitrateKbps)} kbps\n缓冲 ${stats.bufferedMs} / ${stats.targetMs} ms"
-                        } else if (stats.running) {
-                            stats.statusText
-                        } else {
-                            "当前场景：${selectedScene.title}（${selectedScene.tuning.shortLabel()}）"
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (stats.connected) {
-                            MaterialTheme.colorScheme.onPrimaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-
-                    if (stats.connected) {
-                        AudioSpectrumCanvas(
-                            levels = spectrum,
-                            active = stats.connected && !stats.pausedByFocus && !stats.muted,
-                            primaryColor = accentPreset.primary,
-                            secondaryColor = accentPreset.secondary,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(38.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.45f))
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                when (page) {
+                    DashboardPage.STATS -> {
+                        StatsDetailPage(
+                            stats = stats,
+                            bufferHistory = bufferHistory,
+                            jitterHistory = jitterHistory,
+                            appVersion = appVersion,
+                            coreVersion = coreVersion,
+                            checkingUpdate = checkingUpdate,
+                            updateStatus = updateStatus,
+                            onCheckUpdate = { triggerUpdateCheck(manual = true) },
                         )
-                    } else if (stats.running) {
-                        androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
                     }
-
-                    if (stats.pausedByFocus && stats.running) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Button(
-                                onClick = onResumePlayback,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(52.dp),
-                                shape = RoundedCornerShape(16.dp),
-                            ) {
-                                Text(strings.resumeListening, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                            OutlinedButton(
-                                onClick = onDisconnect,
-                                modifier = Modifier.height(52.dp),
-                                shape = RoundedCornerShape(16.dp),
-                            ) {
-                                Text(strings.stop, fontSize = 16.sp)
-                            }
-                        }
-                    } else {
-                        Button(
-                            onClick = {
-                                if (stats.running) {
-                                    onDisconnect()
-                                } else if (!isPaired) {
-                                    Toast.makeText(ctx, "请先点击「扫码」配对 PC", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    onConnect(buildConfig(selectedScene), selectedScene.id)
+                    DashboardPage.MIC -> {
+                        val useLan = !stats.running || stats.activeChannel.contains("USB")
+                        val needsTarget = useLan && lanHost.isBlank()
+                        MicrophonePage(
+                            micState, strings, needsTarget, onToggleMicMute, onMicGainChange,
+                            onToggle = {
+                                when {
+                                    micState.running -> onStopMic()
+                                    needsTarget -> showSettings = true
+                                    useLan -> confirmLanMic = true
+                                    else -> micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                 }
                             },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(52.dp),
-                            shape = RoundedCornerShape(16.dp),
-                            colors = if (stats.connected) {
-                                ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.errorContainer,
-                                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                                )
-                            } else {
-                                ButtonDefaults.buttonColors()
-                            }
-                        ) {
-                            Text(
-                                text = when {
-                                    stats.connected -> strings.stopListening
-                                    stats.running -> strings.cancelConnection
-                                    else -> strings.startListening
-                                },
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Scene Mode Grid + Add Custom Scene Button
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = strings.sceneModes,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    TextButton(onClick = {
-                        editingScene = null
-                        showAddScene = true
-                    }) {
-                        Text(strings.addCustomScene)
-                    }
-                }
-
-                BoxWithConstraints(Modifier.fillMaxWidth()) {
-                    val columns = if (maxWidth.value < 300 * LocalDensity.current.fontScale) 1 else 2
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        val rows = allScenes.chunked(columns)
-                        rows.forEach { rowItems ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                rowItems.forEach { scene ->
-                                    SceneCard(
-                                        scene = scene,
-                                        selected = selectedSceneId == scene.id,
-                                        modifier = Modifier.weight(1f),
-                                        onClick = {
-                                            if (selectedSceneId == scene.id) return@SceneCard
-                                            selectedSceneId = scene.id
-                                            onSaveConfig(lanHost, portText, relayUrl, roomId, relayKey, scene.id)
-                                            if (stats.running) {
-                                                onConnect(buildConfig(scene), scene.id)
-                                                Toast.makeText(ctx, "已切换至「${scene.title}」", Toast.LENGTH_SHORT).show()
-                                            }
-                                        },
-                                        onLongClick = { sceneActionTarget = scene }
-                                    )
-                                }
-                                if (rowItems.size < columns) {
-                                    Spacer(modifier = Modifier.weight(1f))
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Text(
-                    text = "长按任意场景卡片可自定义参数或删除",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.outline,
-                )
-            }
-
-            // Dual Independent Volume Control Card
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)),
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Column {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = when {
-                                    stats.muted -> "${strings.gainLabel} · ${strings.muted}"
-                                    stats.volume > 1.01f -> "${strings.gainLabel} · ${(stats.volume * 100).roundToInt()}% (${strings.boostTag})"
-                                    else -> "${strings.gainLabel} · ${(stats.volume * 100).roundToInt()}%"
-                                },
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            TextButton(onClick = onToggleMute) {
-                                Text(if (stats.muted) strings.unmute else strings.mute)
-                            }
-                        }
-                        Slider(
-                            value = stats.volume.coerceIn(0f, 2f),
-                            onValueChange = onVolumeChange,
-                            valueRange = 0f..2f
                         )
-                        if (stats.volume > 1.01f) {
-                            Text(
-                                text = "已开启软件增益与软限幅防爆音（最高 200%）",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        }
                     }
+                    DashboardPage.LISTEN -> {
+                        updateInfo?.let { info ->
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(16.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "发现新版本 v${info.latestVersion}",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        if (info.notes.isNotBlank()) {
+                                            Text(
+                                                text = info.notes.lineSequence().firstOrNull().orEmpty(),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        TextButton(onClick = {
+                                            onIgnoreUpdate(info.latestVersion)
+                                            updateInfo = null
+                                        }) {
+                                            Text("忽略")
+                                        }
+                                        Button(onClick = {
+                                            val target = info.apkDownloadUrl ?: info.htmlUrl
+                                            runCatching {
+                                                ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
+                                            }
+                                        }) {
+                                            Text("更新")
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
-                    Column {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
+                        if (isPaired || stats.running || pairedPcs.isNotEmpty()) {
                             Text(
-                                text = "${strings.mediaVolLabel} · ${(mediaVolume * 100).roundToInt()}%",
+                                text = buildString {
+                                    append(
+                                        if (stats.hostName.isNotBlank() && (stats.connected || stats.running)) {
+                                            val state = if (stats.connected) strings.connectedPc else strings.statusConnecting
+                                            "$state · ${stats.hostName}"
+                                        } else if (roomId.isNotBlank()) {
+                                            "已配对房间 · $roomId"
+                                        } else if (lanHost.isNotBlank()) {
+                                            "目标 PC · $lanHost"
+                                        } else {
+                                            "扫码配对电脑即可开始收听"
+                                        }
+                                    )
+                                    if (pairedPcs.isNotEmpty()) append("  ▾")
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(enabled = pairedPcs.isNotEmpty()) { showPcSwitcher = true }
+                                    .padding(vertical = 10.dp),
                             )
                         }
-                        Slider(
-                            value = mediaVolume,
-                            onValueChange = { v ->
+                        PlaybackPanel(accentPreset) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                when {
+                                                    stats.pausedByFocus -> Color(0xFFF59E0B)
+                                                    stats.connected -> Color(0xFF10B981)
+                                                    stats.running -> Color(0xFFF59E0B)
+                                                    else -> MaterialTheme.colorScheme.outline
+                                                }
+                                            )
+                                    )
+                                    Text(
+                                        text = when {
+                                            stats.pausedByFocus -> strings.statusPausedFocus
+                                            stats.connected -> strings.statusListening
+                                            stats.running -> strings.statusConnecting
+                                            else -> strings.statusDisconnected
+                                        },
+                                        color = Color.White,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+
+                                if (stats.connected) {
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        modifier = Modifier.weight(1f, fill = false),
+                                        color = Color.White.copy(alpha = 0.14f),
+                                        contentColor = Color.White
+                                    ) {
+                                        Text(
+                                            text = stats.activeChannel,
+                                            maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
+                                }
+                            }
+
+                            Text(
+                                text = if (stats.connected) {
+                                    "${selectedScene.title}  ·  ${"%.0f".format(stats.bitrateKbps)} kbps\n缓冲 ${stats.bufferedMs} / ${stats.targetMs} ms"
+                                } else if (stats.running) {
+                                    stats.statusText
+                                } else if (!isPaired) {
+                                    if (strings.isEnglish) "Scan the QR code on your computer." else "打开电脑端 AudioShare，扫描配对二维码。"
+                                } else {
+                                    "${selectedScene.title}\n${selectedScene.tuning.shortLabel()}"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color(0xFFD9E9FC),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+
+                            if (stats.connected) {
+                                AudioSpectrumCanvas(
+                                    levels = spectrum,
+                                    active = stats.connected && !stats.pausedByFocus && !stats.muted,
+                                    primaryColor = Color.White,
+                                    secondaryColor = accentPreset.secondary,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(38.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color.Black.copy(alpha = 0.18f))
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                )
+                            } else if (stats.running) {
+                                androidx.compose.material3.LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = Color.White, trackColor = Color.White.copy(alpha = 0.18f))
+                            }
+
+                            if (stats.pausedByFocus && stats.running) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Button(
+                                        onClick = onResumePlayback,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp),
+                                        shape = RoundedCornerShape(16.dp),
+                                    ) {
+                                        Text(strings.resumeListening, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                    OutlinedButton(
+                                        onClick = onDisconnect,
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                                        shape = RoundedCornerShape(16.dp),
+                                    ) {
+                                        Text(strings.stop, fontSize = 16.sp)
+                                    }
+                                }
+                            } else {
+                                Button(
+                                    onClick = {
+                                        if (stats.running) {
+                                            onDisconnect()
+                                        } else if (!isPaired) {
+                                            scanPc()
+                                        } else {
+                                            onConnect(buildConfig(selectedScene), selectedScene.id)
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp),
+                                    shape = RoundedCornerShape(16.dp),
+                                    colors = if (stats.connected) {
+                                        ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                        )
+                                    } else {
+                                        ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color(0xFF103454))
+                                    }
+                                ) {
+                                    Text(
+                                        text = when {
+                                            stats.connected -> strings.stopListening
+                                            stats.running -> strings.cancelConnection
+                                            !isPaired -> if (strings.isEnglish) "Scan to pair" else "扫码配对"
+                                            else -> strings.startListening
+                                        },
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
+                        }
+
+                        if (!isPaired && !stats.running) {
+                            OutlinedButton(onClick = { triggerLanDiscovery() }, modifier = Modifier.fillMaxWidth()) {
+                                Text(if (strings.isEnglish) "Find computers on Wi-Fi" else "发现局域网电脑")
+                            }
+                        }
+                        if (!stats.running && isPaired) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                OutlinedButton(
+                                    onClick = { triggerLanDiscovery() },
+                                    modifier = Modifier.weight(1f)
+                                ) { Text(strings.discover) }
+                                FilledTonalButton(
+                                    onClick = ::scanPc,
+                                    modifier = Modifier.weight(1f)
+                                ) { Text(strings.scan) }
+                            }
+                        }
+
+                        PlaybackVolume(
+                            stats, strings, mediaVolume, onToggleMute, onVolumeChange,
+                            onMediaVolume = { v ->
                                 mediaVolume = v
                                 val target = (v * maxMediaVol).roundToInt().coerceIn(0, maxMediaVol)
                                 runCatching { audioMgr.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0) }
                             },
-                            valueRange = 0f..1f
                         )
-                    }
-                }
-            }
 
-            // Reverse Microphone Card (Phone -> PC over UDP 19003)
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = if (micState.running) {
-                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
-                    } else {
-                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-                    }
-                ),
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = strings.reverseMicTitle,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Text(
-                                text = when {
-                                    micState.error != null -> micState.error
-                                    micState.running && micState.muted -> strings.reverseMicMuted
-                                    micState.running && micState.transportLabel.isNotEmpty() -> "${strings.reverseMicRunning} (${micState.transportLabel})"
-                                    micState.running -> if (strings.isEnglish) "Connecting…" else "正在建立加密连接…"
-                                    else -> strings.reverseMicSub
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            if (micState.running) {
-                                TextButton(onClick = onToggleMicMute) {
-                                    Text(if (micState.muted) strings.unmute else strings.mute)
+                        // Scene Mode Grid + Add Custom Scene Button
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = strings.sceneModes,
+                                    modifier = Modifier.weight(1f),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                TextButton(onClick = {
+                                    editingScene = null
+                                    showAddScene = true
+                                }) {
+                                    Text(strings.addCustomScene)
                                 }
                             }
-                            FilledTonalButton(
-                                onClick = {
-                                    if (micState.running) {
-                                        onStopMic()
-                                    } else {
-                                        if (!stats.running || stats.activeChannel.contains("USB")) {
-                                            confirmLanMic = true
-                                        } else {
-                                            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+
+                            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                                val columns = if (maxWidth.value < 310 * LocalDensity.current.fontScale) 1 else 2
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    val rows = allScenes.chunked(columns)
+                                    rows.forEach { rowItems ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            rowItems.forEach { scene ->
+                                                SceneCard(
+                                                    scene = scene,
+                                                    selected = selectedSceneId == scene.id,
+                                                    modifier = Modifier.weight(1f),
+                                                    onClick = {
+                                                        if (selectedSceneId == scene.id) return@SceneCard
+                                                        selectedSceneId = scene.id
+                                                        onSaveConfig(lanHost, portText, relayUrl, roomId, relayKey, scene.id)
+                                                        if (stats.running) {
+                                                            onConnect(buildConfig(scene), scene.id)
+                                                            Toast.makeText(ctx, "已切换至「${scene.title}」", Toast.LENGTH_SHORT).show()
+                                                        }
+                                                    },
+                                                    onLongClick = { sceneActionTarget = scene }
+                                                )
+                                            }
+                                            if (rowItems.size < columns) {
+                                                Spacer(modifier = Modifier.weight(1f))
+                                            }
                                         }
                                     }
                                 }
-                            ) {
-                                Text(if (micState.running) strings.reverseMicOff else strings.reverseMicOn)
                             }
-                        }
-                    }
-                    if (micState.running) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(50))
-                                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.5f))
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(micState.level.coerceIn(0f, 1f))
-                                    .height(6.dp)
-                                    .background(MaterialTheme.colorScheme.primary)
+
+                            Text(
+                                text = "长按任意场景卡片可自定义参数或删除",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.outline,
                             )
                         }
-                    }
-                    Column {
+
+                        // Subtle Footer Version Trigger
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            val micGainPct = (micState.gain * 100).roundToInt()
                             Text(
-                                text = when {
-                                    micState.gain > 1.01f -> "${strings.micGainLabel} · $micGainPct% (${strings.boostTag})"
-                                    else -> "${strings.micGainLabel} · $micGainPct%"
+                                text = if (stats.connected && stats.encrypted) {
+                                    "AudioShare v$appVersion · E2EE 已加密"
+                                } else {
+                                    "AudioShare v$appVersion · 点击切换至统计页"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            if (micGainPct != 100) {
-                                TextButton(onClick = { onMicGainChange(1.0f) }) {
-                                    Text(strings.reset)
-                                }
-                            }
-                        }
-                        Slider(
-                            value = micState.gain.coerceIn(0f, 4f),
-                            onValueChange = { raw ->
-                                val stepped = ((raw * 10f).roundToInt() / 10f).coerceIn(0f, 4f)
-                                onMicGainChange(stepped)
-                            },
-                            valueRange = 0f..4f,
-                            steps = 39,
-                        )
-                        if (micState.gain > 1.01f) {
-                            Text(
-                                text = strings.micBoostHint,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { page = DashboardPage.STATS }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
                             )
                         }
                     }
                 }
             }
-
-            // Subtle Footer Version Trigger
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = if (stats.connected && stats.encrypted) {
-                        "AudioShare v$appVersion · E2EE 已加密"
-                    } else {
-                        "AudioShare v$appVersion · 点击切换至统计页"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { activeTab = 1 }
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
-                )
-            }
-            } // end Home tab
         }
     }
 
-    // Add / Edit Scene Sheet (supports BOTH built-in presets and custom scenes!)
     if (showAddScene) {
         SceneEditorBottomSheet(
             initialScene = editingScene,
@@ -1558,25 +1416,29 @@ private fun AudioShareHomeScreen(
 
     // Advanced Connection Settings Bottom Sheet
     if (showSettings) {
+        var revealKey by remember { mutableStateOf(false) }
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = { showSettings = false },
+            modifier = Modifier.statusBarsPadding(),
+            containerColor = MaterialTheme.colorScheme.surface,
             sheetState = sheetState,
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
+                    .imePadding().verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "连接与高级设置",
+                    text = if (strings.isEnglish) "Settings" else "设置",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                 )
+                Text(if (strings.isEnglish) "Computer & relay" else "电脑与中继", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 Text(
-                    text = "日常使用建议直接扫码自动配置；如需手动微调可在此修改。",
+                    text = if (strings.isEnglish) "Pair to fill in these fields automatically." else "配对后自动填写连接信息，也可以在这里手动修改。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1610,26 +1472,38 @@ private fun AudioShareHomeScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     OutlinedTextField(
                         value = roomId,
                         onValueChange = { roomId = it },
                         label = { Text("房间号") },
                         singleLine = true,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
                         value = relayKey,
                         onValueChange = { relayKey = it },
-                        label = { Text("Access Key") },
+                        label = { Text(if (strings.isEnglish) "Access Key" else "访问密钥") },
+                        visualTransformation = if (revealKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            TextButton(onClick = { revealKey = !revealKey }) {
+                                Text(if (strings.isEnglish) {
+                                    if (revealKey) "Hide" else "Show"
+                                } else {
+                                    if (revealKey) "隐藏" else "显示"
+                                })
+                            }
+                        },
                         singleLine = true,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
 
+                androidx.compose.material3.HorizontalDivider()
+                Text(if (strings.isEnglish) "Appearance & language" else "外观与语言", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 Text(strings.languageTitle, style = MaterialTheme.typography.titleSmall)
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -1922,7 +1796,7 @@ private fun AudioShareHomeScreen(
                             color = if (isCurrent) {
                                 MaterialTheme.colorScheme.primaryContainer
                             } else {
-                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                MaterialTheme.colorScheme.surface
                             },
                             shape = RoundedCornerShape(12.dp),
                         ) {
@@ -1998,12 +1872,14 @@ private fun SceneEditorBottomSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        modifier = Modifier.statusBarsPadding(),
+        containerColor = MaterialTheme.colorScheme.surface,
         sheetState = sheetState,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
+                .imePadding().verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -2227,7 +2103,8 @@ private fun AudioSpectrumCanvas(
     modifier: Modifier = Modifier,
 ) {
     Canvas(modifier = modifier) {
-        val count = levels.size.coerceAtLeast(1)
+        if (levels.isEmpty()) return@Canvas
+        val count = levels.size
         val gap = 4.dp.toPx()
         val barWidth = ((size.width - gap * (count - 1)) / count).coerceAtLeast(2f)
         val brush = if (active) {
@@ -2262,7 +2139,7 @@ private fun TrendLineChart(
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -2312,21 +2189,25 @@ private fun StatsDetailPage(
     onCheckUpdate: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            StatPair("实时码率", if (stats.connected) "${"%.0f".format(stats.bitrateKbps)} kbps" else "—", Modifier.weight(1f))
+            StatPair("往返延迟", stats.rttMs?.takeIf { stats.connected }?.let { "$it ms" } ?: "—", Modifier.weight(1f))
+        }
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("连接与安全", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 Text("状态：${stats.statusText}", style = MaterialTheme.typography.bodySmall)
                 Text("通道：${stats.activeChannel}", style = MaterialTheme.typography.bodySmall)
                 Text(
-                    "加密：${if (stats.encrypted) "E2EE (${stats.keyFingerprint})" else "未加密"}",
+                    if (!stats.connected) "加密：—" else "加密：${if (stats.encrypted) "E2EE (${stats.keyFingerprint})" else "未加密"}",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Text(
-                    "码率：${"%.1f".format(stats.bitrateKbps)} kbps  ·  RTT：${stats.rttMs?.let { "${it} ms" } ?: "--"}  ·  时钟漂移：${stats.driftPpm} ppm",
+                    "时钟漂移：${stats.driftPpm} ppm",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
@@ -2349,7 +2230,7 @@ private fun StatsDetailPage(
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("数据包与异常统计", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
@@ -2424,7 +2305,7 @@ private fun SceneCard(
             containerColor = if (selected) {
                 MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
             } else {
-                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                MaterialTheme.colorScheme.surface
             }
         )
     ) {
@@ -2468,6 +2349,257 @@ private fun SceneCard(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+    }
+}
+
+@Composable
+private fun MicrophonePage(
+    micState: MicUplinkState,
+    strings: UiStrings,
+    needsTarget: Boolean,
+    onToggleMicMute: () -> Unit,
+    onMicGainChange: (Float) -> Unit,
+    onToggle: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = if (micState.running) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+            } else {
+                MaterialTheme.colorScheme.surface
+            }
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = strings.reverseMicTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = when {
+                            micState.error != null -> micState.error
+                            micState.running && micState.muted -> strings.reverseMicMuted
+                            micState.running && micState.transportLabel.isNotEmpty() -> "${strings.reverseMicRunning} (${micState.transportLabel})"
+                            micState.running -> if (strings.isEnglish) "Connecting…" else "正在建立加密连接…"
+                            needsTarget -> if (strings.isEnglish) "Set the computer’s LAN address first." else "请先在设置中填写电脑的局域网 IP。"
+                            else -> strings.reverseMicSub
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (micState.error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 5,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (micState.running) {
+                        OutlinedButton(onClick = onToggleMicMute, modifier = Modifier.weight(1f)) {
+                            Text(if (micState.muted) strings.unmute else strings.mute)
+                        }
+                    }
+                    Button(
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        colors = if (micState.running) ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        ) else ButtonDefaults.buttonColors(),
+                        onClick = onToggle,
+                    ) {
+                        Text(when {
+                            micState.running -> strings.reverseMicOff
+                            needsTarget -> strings.settings
+                            else -> strings.reverseMicOn
+                        })
+                    }
+                }
+            }
+            if (micState.running) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.5f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(micState.level.coerceIn(0f, 1f))
+                            .height(6.dp)
+                            .background(MaterialTheme.colorScheme.primary)
+                    )
+                }
+            }
+        }
+    }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Column {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    val micGainPct = (micState.gain * 100).roundToInt()
+                    Text(
+                        modifier = Modifier.weight(1f),
+                        text = when {
+                            micState.gain > 1.01f -> "${strings.micGainLabel} · $micGainPct% (${strings.boostTag})"
+                            else -> "${strings.micGainLabel} · $micGainPct%"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (micGainPct != 100) {
+                        TextButton(onClick = { onMicGainChange(1.0f) }) {
+                            Text(strings.reset)
+                        }
+                    }
+                }
+                Slider(
+                    value = micState.gain.coerceIn(0f, 4f),
+                    onValueChange = { raw ->
+                        val stepped = ((raw * 10f).roundToInt() / 10f).coerceIn(0f, 4f)
+                        onMicGainChange(stepped)
+                    },
+                    valueRange = 0f..4f,
+                    steps = 39,
+                    colors = androidx.compose.material3.SliderDefaults.colors(
+                        activeTickColor = Color.Transparent,
+                        inactiveTickColor = Color.Transparent,
+                    ),
+                )
+                if (micState.gain > 1.01f) {
+                    Text(
+                        text = strings.micBoostHint,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+        }
+    }
+
+    val english = strings.isEnglish
+    Text(
+        if (english) "Use in calls" else "在电脑通话中使用",
+        style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.SemiBold,
+    )
+    val steps = if (english) listOf(
+        "Select CABLE Input on the PC and start receiving.",
+        "Start the phone microphone and check the level on the PC.",
+        "Select CABLE Output as your call app’s microphone.",
+    ) else listOf(
+        "电脑端选择 CABLE Input，开启接收。",
+        "开启手机麦克风，确认电脑端电平条有变化。",
+        "通话软件的麦克风选择 CABLE Output。",
+    )
+    steps.forEachIndexed { index, step ->
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Box(
+                Modifier.size(26.dp).background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text((index + 1).toString(), style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer)
+            }
+            Text(step, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+    Text(
+        if (english) "Install VB-Cable for virtual routing. To monitor only, use headphones."
+        else "虚拟麦克风需安装 VB-Cable。只想试听时，电脑端选择耳机即可。",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
+private fun PlaybackVolume(
+    stats: StreamStats,
+    strings: UiStrings,
+    mediaVolume: Float,
+    onToggleMute: () -> Unit,
+    onVolumeChange: (Float) -> Unit,
+    onMediaVolume: (Float) -> Unit,
+) {
+    var showSystemVolume by rememberSaveable { mutableStateOf(false) }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        modifier = Modifier.weight(1f),
+                        text = when {
+                            stats.muted -> "${strings.gainLabel} · ${strings.muted}"
+                            stats.volume > 1.01f -> "${strings.gainLabel} · ${(stats.volume * 100).roundToInt()}% (${strings.boostTag})"
+                            else -> "${strings.gainLabel} · ${(stats.volume * 100).roundToInt()}%"
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    TextButton(onClick = { showSystemVolume = !showSystemVolume }) {
+                        Text(if (strings.isEnglish) "System" else "系统音量")
+                    }
+                    TextButton(onClick = onToggleMute) {
+                        Text(if (stats.muted) strings.unmute else strings.mute)
+                    }
+                }
+                Slider(
+                    value = stats.volume.coerceIn(0f, 2f),
+                    onValueChange = onVolumeChange,
+                    valueRange = 0f..2f
+                )
+                if (stats.volume > 1.01f) {
+                    Text(
+                        text = "已开启软件增益与软限幅防爆音（最高 200%）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+
+            if (showSystemVolume) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "${strings.mediaVolLabel} · ${(mediaVolume * 100).roundToInt()}%",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Slider(
+                    value = mediaVolume,
+                    onValueChange = onMediaVolume,
+                    valueRange = 0f..1f
+                )
+            }
         }
     }
 }

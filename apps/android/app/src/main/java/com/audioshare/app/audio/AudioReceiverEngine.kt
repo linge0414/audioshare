@@ -979,6 +979,7 @@ class AudioReceiverEngine(private val context: Context) {
                         "已连接到 $hostName (公网中继回落 · ${config.preset.label})"
                     }
                 )
+                onConnectionStateChanged?.invoke()
             }
         )
         p2pPuncher = puncher

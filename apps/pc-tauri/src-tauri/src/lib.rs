@@ -12,7 +12,7 @@ use mic_rx::{idle_mic_status, new_shared_mic_sink, MicReceiverHandle, MicStatusD
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, State, WindowEvent};
+use tauri::{Emitter, Manager, State, WindowEvent};
 use tokio::sync::Mutex;
 
 #[cfg(windows)]
@@ -349,6 +349,24 @@ fn idle_snapshot() -> HostStatusSnapshot {
     }
 }
 
+// Called only after a title-bar drag, never during normal playback.
+#[tauri::command]
+fn window_drag_held() -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetAsyncKeyState(key: i32) -> i16;
+        }
+        // VK_LBUTTON and VK_RBUTTON also cover swapped mouse buttons.
+        unsafe { GetAsyncKeyState(1) < 0 || GetAsyncKeyState(2) < 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[cfg(windows)]
 fn acquire_single_instance_mutex() -> bool {
     extern "system" {
@@ -590,6 +608,7 @@ pub fn run() {
                             let _ = win.show();
                             let _ = win.unminimize();
                             let _ = win.set_focus();
+                            let _ = win.emit("restore-main", ());
                         }
                     }
                     "mute" => {
@@ -646,12 +665,16 @@ pub fn run() {
                     {
                         let app = tray.app_handle();
                         if let Some(win) = app.get_webview_window("main") {
-                            if win.is_visible().unwrap_or(false) {
+                            if win.is_visible().unwrap_or(false)
+                                && !win.is_minimized().unwrap_or(false)
+                                && win.is_resizable().unwrap_or(true)
+                            {
                                 let _ = win.hide();
                             } else {
                                 let _ = win.show();
                                 let _ = win.unminimize();
                                 let _ = win.set_focus();
+                                let _ = win.emit("restore-main", ());
                             }
                         }
                     }
@@ -670,6 +693,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            window_drag_held,
             get_audio_health,
             list_devices,
             list_audio_apps,
