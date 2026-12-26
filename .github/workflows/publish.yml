@@ -89,8 +89,20 @@ jobs:
           if ! jq -e '.draft' ../draft.json >/dev/null; then
             test "$GITHUB_EVENT_NAME" = push
             gh release create "$TAG" --draft --verify-tag --generate-notes
-            gh api "repos/$GH_REPO/releases?per_page=100" --paginate --slurp |
-              jq -e --arg tag "$TAG" '[.[][] | select(.draft and .tag_name == $tag)] | select(length == 1) | .[0]' > ../draft.json
+            for attempt in {1..15}; do
+              gh api "repos/$GH_REPO/releases?per_page=100" --paginate --slurp > ../releases.json
+              status=0
+              jq -e --arg tag "$TAG" '[.[][] | select(.draft and .tag_name == $tag)] |
+                if length == 1 then .[0] elif length == 0 then empty else error("Ambiguous draft release") end' \
+                ../releases.json > ../draft.json || status=$?
+              if [[ "$status" -eq 0 ]]; then
+                break
+              fi
+              if [[ "$status" -ne 4 || "$attempt" -eq 15 ]]; then
+                exit "$status"
+              fi
+              sleep 2
+            done
           fi
           id=$(jq -er '.id' ../draft.json)
           for file in "${files[@]}"; do
@@ -102,8 +114,20 @@ jobs:
               gh release upload "$TAG" "$file"
             fi
           done
-          gh api "repos/$GH_REPO/releases/$id" > ../current.json
-          jq -e --arg tag "$TAG" '.draft and .tag_name == $tag and all(.assets[]; .state == "uploaded")' ../current.json
+          for attempt in {1..10}; do
+            gh api "repos/$GH_REPO/releases/$id" > ../current.json
+            if jq -e --arg tag "$TAG" --argjson count "${#files[@]}" \
+              '.draft and .tag_name == $tag and (.assets | length == $count) and all(.assets[]; .state == "uploaded" and (.digest != null))' \
+              ../current.json >/dev/null
+            then
+              break
+            fi
+            if [[ "$attempt" -eq 10 ]]; then
+              cat ../current.json >&2
+              exit 1
+            fi
+            sleep 2
+          done
           sort -o ../expected.txt ../expected.txt
           jq -r '.assets[] | "\(.name) \(.digest)"' ../current.json | sort | diff -u ../expected.txt -
           check_tag
