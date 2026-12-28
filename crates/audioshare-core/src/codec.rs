@@ -46,6 +46,12 @@ impl AudioFrameEncoder {
         })
     }
 
+    pub(crate) fn set_opus_bitrate(&mut self, kbps: u16) {
+        if let Some(enc) = &mut self.opus {
+            enc.bitrate_bps = i32::from(kbps) * 1000;
+        }
+    }
+
     pub fn spec(&self) -> AudioStreamSpec {
         self.spec
     }

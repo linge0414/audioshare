@@ -131,6 +131,7 @@ struct SharedHostState {
     spec: RwLock<AudioStreamSpec>,
     preset_name: RwLock<String>,
     clients: RwLock<HashMap<u64, ConnectedClient>>,
+    feedback: audioshare_core::NetworkRate,
     p2p_peers: RwLock<HashMap<[u8; 8], P2pPeerState>>,
     pending_stun: RwLock<HashMap<[u8; 12], oneshot::Sender<SocketAddr>>>,
     cached_stun: RwLock<Option<(SocketAddr, Instant)>>,
@@ -335,6 +336,7 @@ impl ActiveSession {
             spec: RwLock::new(initial_spec),
             preset_name: RwLock::new(cfg.preset.clone()),
             clients: RwLock::new(HashMap::new()),
+            feedback: Default::default(),
             p2p_peers: RwLock::new(HashMap::new()),
             pending_stun: RwLock::new(HashMap::new()),
             cached_stun: RwLock::new(None),
@@ -419,6 +421,7 @@ impl ActiveSession {
                         if *fanout_stop.borrow() { break; }
                     }
                     Some(new_spec) = preset_rx.recv() => {
+                        fanout_state.feedback.reset();
                         if let Ok(s) = SenderPipeline::new(
                             fanout_state.stream_id,
                             new_spec,
@@ -495,6 +498,7 @@ impl ActiveSession {
                                 continue;
                             }
 
+                            sender.adapt_rate(&fanout_state.feedback, clients_guard.len() + relay_cnt.max(p2p_targets.len()));
                             let frame = match sender.encode_and_seal_or_dtx_f32(&frame_f32) {
                                 Ok(Some(f)) => f,
                                 Ok(None) => continue, // Silence DTX skipped
@@ -957,6 +961,7 @@ async fn handle_direct_client(
                         rtt_ms,
                     }) = serde_json::from_str::<ControlMessage>(&line)
                     {
+                        state.feedback.report(lost_packets, jitter_ms, state.spec.read().await.frame_duration_ms);
                         if let Some(c) = state.clients.read().await.get(&client_id) {
                             c.lost_packets.store(lost_packets as u64, Ordering::Relaxed);
                             c.jitter_ms.store(jitter_ms as u64, Ordering::Relaxed);
@@ -1178,10 +1183,13 @@ async fn handle_relay_msg(
                 spec: new_spec,
             })
         }
-        ControlMessage::Heartbeat { client_time_ms, .. } => Some(ControlMessage::HeartbeatAck {
-            client_time_ms,
-            host_time_ms: now_ms(),
-        }),
+        ControlMessage::Heartbeat { client_time_ms, lost_packets, jitter_ms, .. } => {
+            state.feedback.report(lost_packets, jitter_ms, state.spec.read().await.frame_duration_ms);
+            Some(ControlMessage::HeartbeatAck {
+                client_time_ms,
+                host_time_ms: now_ms(),
+            })
+        }
         ControlMessage::P2pOffer { sdp_or_quic_params } => {
             if let Ok(offer) = serde_json::from_str::<P2pSignalPayload>(&sdp_or_quic_params) {
                 if let Some(token) = offer.parse_token_bytes() {
@@ -1248,6 +1256,22 @@ fn spawn_udp_demux_task(state: Arc<SharedHostState>, mut stop_rx: watch::Receive
                 res = state.udp_socket.recv_from(&mut buf) => {
                     let Ok((len, src)) = res else { continue };
                     let data = &buf[..len];
+
+                    // Echo a timestamp only to an already verified audio endpoint.
+                    // Distinct magic keeps these probes out of legacy NAT handshakes.
+                    if len == 24 && data.starts_with(b"ASRTTPNG") {
+                        let token: [u8; 8] = data[8..16].try_into().unwrap();
+                        let valid = state.p2p_peers.read().await.get(&token)
+                            .is_some_and(|peer| peer.remote_addr == Some(src)
+                                && peer.last_seen.elapsed() < Duration::from_secs(10));
+                        if valid {
+                            let mut reply = [0u8; 24];
+                            reply.copy_from_slice(data);
+                            reply[..8].copy_from_slice(b"ASRTTPON");
+                            let _ = state.udp_socket.send_to(&reply, src).await;
+                        }
+                        continue;
+                    }
 
                     // 1. Check P2P hole-punch PING / PONG control packets.
                     if let Some(ctrl) = parse_ctrl_packet(data) {

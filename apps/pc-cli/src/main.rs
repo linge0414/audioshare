@@ -112,6 +112,7 @@ pub(crate) struct HostState {
     pub(crate) stream_id: u16,
     pub(crate) spec: RwLock<AudioStreamSpec>,
     clients: RwLock<HashMap<u64, ConnectedClient>>,
+    feedback: audioshare_core::NetworkRate,
     /// Signals the encoder loop to rebuild `SenderPipeline` when a client requests a new preset.
     pub(crate) preset_tx: mpsc::Sender<AudioStreamSpec>,
 }
@@ -185,6 +186,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         stream_id,
         spec: RwLock::new(initial_spec),
         clients: RwLock::new(HashMap::new()),
+        feedback: Default::default(),
         preset_tx,
     });
 
@@ -272,6 +274,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             tokio::select! {
                 Some(new_spec) = preset_rx.recv() => {
+                    fanout_state.feedback.reset();
                     match SenderPipeline::new(
                         fanout_state.stream_id,
                         new_spec,
@@ -308,6 +311,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         }
 
+                        sender.adapt_rate(&fanout_state.feedback, clients_guard.len() + relay_count);
                         let frame = match sender.encode_and_seal_or_dtx_f32(&frame_f32) {
                             Ok(Some(f)) => f,
                             Ok(None) => continue, // Silence DTX skipped
@@ -513,7 +517,8 @@ async fn handle_client(
         while let Some(line) = lines.next_line().await? {
             if let Ok(msg) = serde_json::from_str::<ControlMessage>(&line) {
                 match msg {
-                    ControlMessage::Heartbeat { client_time_ms, .. } => {
+                    ControlMessage::Heartbeat { client_time_ms, lost_packets, jitter_ms, .. } => {
+                        state.feedback.report(lost_packets, jitter_ms, state.spec.read().await.frame_duration_ms);
                         write_json_line(
                             &mut writer,
                             &ControlMessage::HeartbeatAck {

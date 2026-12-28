@@ -1,5 +1,5 @@
-/// Imperceptible micro-resampler (±0.08% max, ~800 ppm) that keeps jitter buffer
-/// occupancy locked around target over multi-hour playback despite PC/phone crystal drift.
+/// Stereo playout servo. Steady correction is limited to 800 ppm. A sustained
+/// backlog can temporarily drain at up to 0.6% without skipping a whole frame.
 pub struct DriftCompensator {
     smoothed_error: f64,
     current_ratio: f64,
@@ -27,19 +27,24 @@ impl DriftCompensator {
         }
     }
 
-    /// Updates smoothed occupancy error (`buffered_frames - target_frames`).
     pub fn update_occupancy(&mut self, buffered_frames: usize, target_frames: usize) {
-        let err = buffered_frames as f64 - target_frames as f64;
-        self.smoothed_error = self.smoothed_error * 0.98 + err * 0.02;
+        self.update_timed(buffered_frames, target_frames, 20);
+    }
 
-        if self.smoothed_error > 1.5 {
-            // Buffer slowly growing -> consume slightly faster (~300 ppm).
-            self.current_ratio = 1.0003;
-        } else if self.smoothed_error < -1.5 {
-            // Buffer slowly draining -> consume slightly slower (~300 ppm).
-            self.current_ratio = 0.9997;
-        } else if self.smoothed_error.abs() < 0.5 {
-            self.current_ratio = 1.0;
+    pub fn update_timed(&mut self, buffered: usize, target: usize, frame_ms: u16) {
+        let dt = f64::from(frame_ms);
+        let err = (buffered as f64 - target as f64) * dt;
+        // Use elapsed audio time, so 5/10/20 ms presets have the same response.
+        self.smoothed_error += (err - self.smoothed_error) * dt / (800.0 + dt);
+        let delta = self.smoothed_error;
+        let fine = (delta.signum() * (delta.abs() - dt * 0.4).max(0.0) * 12.0).clamp(-800.0, 800.0);
+        let catch_up = ((delta - 60.0) * 40.0).clamp(0.0, 5200.0);
+        let desired = 1.0 + (fine + catch_up) / 1_000_000.0;
+        let limit = dt * 0.000002;
+        self.current_ratio += (desired - self.current_ratio).clamp(-limit, limit);
+        // Stop speeding up immediately if the queue is now running low.
+        if buffered <= target {
+            self.current_ratio = self.current_ratio.min(1.0);
         }
     }
 
@@ -110,11 +115,26 @@ mod tests {
         for _ in 0..200 {
             dc.update_occupancy(5, 2);
         }
-        assert_eq!(dc.drift_ppm(), 300);
+        assert!((400..=800).contains(&dc.drift_ppm()));
         let input = vec![0.25f32; 960 * 2 * 5]; // 5 frames = 4800 stereo frames
         let mut out = Vec::new();
         dc.process_stereo_f32(&input, &mut out);
         let out_frames = out.len() / 2;
         assert!(out_frames < 4800 && out_frames >= 4790);
+    }
+
+    #[test]
+    fn sustained_backlog_is_bounded_and_a_dip_cancels_catchup() {
+        let mut dc = DriftCompensator::new();
+        for _ in 0..400 {
+            dc.update_timed(64, 8, 20);
+        }
+        assert_eq!(dc.drift_ppm(), 6000);
+        dc.update_timed(2, 8, 20);
+        assert!(dc.drift_ppm() <= 0);
+        for _ in 0..400 {
+            dc.update_timed(1, 8, 20);
+        }
+        assert_eq!(dc.drift_ppm(), -800);
     }
 }

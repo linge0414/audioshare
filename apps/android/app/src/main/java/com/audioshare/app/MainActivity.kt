@@ -40,9 +40,6 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.activity.result.contract.ActivityResultContracts
@@ -90,7 +87,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -741,8 +737,7 @@ private fun AudioShareHomeScreen(
     val listenScroll = rememberScrollState()
     val micScroll = rememberScrollState()
     val statsScroll = rememberScrollState()
-    val bufferHistory = remember { mutableStateListOf<Float>() }
-    val jitterHistory = remember { mutableStateListOf<Float>() }
+
     var editingScene by remember { mutableStateOf<SceneItem?>(null) }
     var showAddScene by remember { mutableStateOf(false) }
     var sceneActionTarget by remember { mutableStateOf<SceneItem?>(null) }
@@ -776,15 +771,6 @@ private fun AudioShareHomeScreen(
     val maxMediaVol = remember { audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
     var mediaVolume by remember {
         mutableFloatStateOf(audioMgr.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxMediaVol)
-    }
-
-    LaunchedEffect(stats.packetsReceived, stats.connected, stats.bufferedMs, stats.jitterMs) {
-        if (stats.connected) {
-            bufferHistory.add(stats.bufferedMs.toFloat())
-            jitterHistory.add(stats.jitterMs)
-            while (bufferHistory.size > 60) bufferHistory.removeAt(0)
-            while (jitterHistory.size > 60) jitterHistory.removeAt(0)
-        }
     }
 
     fun recordCurrentPc(nameOverride: String = "") {
@@ -951,6 +937,7 @@ private fun AudioShareHomeScreen(
                     }, stats.connected, micState.running,
                     strings.isEnglish, strings.settings, { showSettings = true },
                 )
+                if (page == DashboardPage.STATS && pinStats()) LiveStats(stats)
             }
             Column(
                 modifier = Modifier.weight(1f).widthIn(max = 640.dp).fillMaxWidth()
@@ -961,8 +948,6 @@ private fun AudioShareHomeScreen(
                     DashboardPage.STATS -> {
                         StatsDetailPage(
                             stats = stats,
-                            bufferHistory = bufferHistory,
-                            jitterHistory = jitterHistory,
                             appVersion = appVersion,
                             coreVersion = coreVersion,
                             checkingUpdate = checkingUpdate,
@@ -2128,60 +2113,8 @@ private fun AudioSpectrumCanvas(
 }
 
 @Composable
-private fun TrendLineChart(
-    values: List<Float>,
-    lineColor: Color,
-    label: String,
-    unit: String,
-) {
-    val latest = values.lastOrNull() ?: 0f
-    val maxVal = (values.maxOrNull() ?: 10f).coerceAtLeast(10f)
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-    ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(label, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
-                Text(
-                    text = "${"%.1f".format(latest)} $unit",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = lineColor,
-                )
-            }
-            Canvas(modifier = Modifier.fillMaxWidth().height(72.dp)) {
-                if (values.size < 2) {
-                    drawLine(
-                        color = lineColor.copy(alpha = 0.3f),
-                        start = Offset(0f, size.height / 2f),
-                        end = Offset(size.width, size.height / 2f),
-                        strokeWidth = 2.dp.toPx(),
-                    )
-                    return@Canvas
-                }
-                val path = Path()
-                val stepX = size.width / (values.size - 1).coerceAtLeast(1)
-                values.forEachIndexed { idx, v ->
-                    val x = idx * stepX
-                    val y = size.height - ((v / maxVal).coerceIn(0f, 1f) * (size.height - 6f)) - 3f
-                    if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
-                }
-                drawPath(
-                    path = path,
-                    color = lineColor,
-                    style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round),
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun StatsDetailPage(
     stats: StreamStats,
-    bufferHistory: List<Float>,
-    jitterHistory: List<Float>,
     appVersion: String,
     coreVersion: String,
     checkingUpdate: Boolean,
@@ -2189,9 +2122,11 @@ private fun StatsDetailPage(
     onCheckUpdate: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            StatPair("实时码率", if (stats.connected) "${"%.0f".format(stats.bitrateKbps)} kbps" else "—", Modifier.weight(1f))
-            StatPair("往返延迟", stats.rttMs?.takeIf { stats.connected }?.let { "$it ms" } ?: "—", Modifier.weight(1f))
+        if (!pinStats()) LiveStats(stats)
+        LinkSummary(stats)
+        if (stats.connected) {
+            TrendLineChart(stats.samples, "播放缓冲", MaterialTheme.colorScheme.primary, true)
+            TrendLineChart(stats.samples, "网络抖动", MaterialTheme.colorScheme.secondary, false)
         }
         Card(
             modifier = Modifier.fillMaxWidth(),
@@ -2207,25 +2142,11 @@ private fun StatsDetailPage(
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Text(
-                    "时钟漂移：${stats.driftPpm} ppm",
+                    "播放速率修正：${stats.driftPpm} ppm",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
         }
-
-        TrendLineChart(
-            values = bufferHistory,
-            lineColor = MaterialTheme.colorScheme.primary,
-            label = "播放缓冲趋势（近 60 秒）",
-            unit = "ms",
-        )
-
-        TrendLineChart(
-            values = jitterHistory,
-            lineColor = MaterialTheme.colorScheme.secondary,
-            label = "网络抖动趋势（近 60 秒）",
-            unit = "ms",
-        )
 
         Card(
             modifier = Modifier.fillMaxWidth(),

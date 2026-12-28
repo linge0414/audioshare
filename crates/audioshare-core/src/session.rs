@@ -67,6 +67,13 @@ impl SenderPipeline {
         self.spec
     }
 
+    /// Adjust in place to preserve codec state, frame counters and packet timing.
+    pub fn adapt_rate(&mut self, feedback: &crate::NetworkRate, listeners: usize) {
+        if self.spec.codec == AudioCodec::Opus {
+            self.encoder.set_opus_bitrate(feedback.limit(self.spec.bitrate_kbps, listeners));
+        }
+    }
+
     pub fn is_encrypted(&self) -> bool {
         self.room_key.is_some()
     }
@@ -326,8 +333,12 @@ impl ReceiverPipeline {
         };
 
         if matches!(status, PullStatus::AudioReady) {
-            self.drift
-                .update_occupancy(self.jitter.buffered_frames() + 1, self.jitter.target_frames());
+            let metrics = self.jitter.metrics();
+            self.drift.update_timed(
+                metrics.buffered_frames + 1,
+                metrics.target_frames,
+                metrics.frame_duration_ms,
+            );
         }
         self.drift
             .process_stereo_f32(&self.decoded_f32, &mut self.adjusted_f32);

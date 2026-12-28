@@ -28,6 +28,8 @@ class P2pHolePuncher(
     companion object {
         private val PING_MAGIC = "ASP2PPNG".toByteArray(Charsets.US_ASCII)
         private val PONG_MAGIC = "ASP2PPON".toByteArray(Charsets.US_ASCII)
+        private val RTT_PING = "ASRTTPNG".toByteArray(Charsets.US_ASCII)
+        private val RTT_PONG = "ASRTTPON".toByteArray(Charsets.US_ASCII)
         private const val CTRL_LEN = 16
         private const val STUN_MAGIC_COOKIE = 0x2112A442
         private val STUN_SERVERS = listOf(
@@ -49,6 +51,17 @@ class P2pHolePuncher(
 
     private val remoteCandidates = CopyOnWriteArrayList<InetSocketAddress>()
     @Volatile private var verifiedPeer: InetSocketAddress? = null
+
+    // Keep NAT pings backward-compatible. Only timestamped replies from the
+    // active audio endpoint can produce an RTT sample.
+    private val pendingProbe = AtomicLong(0)
+    private data class Sample(val peer: InetSocketAddress, val at: Long, val rtt: Int)
+    @Volatile private var sample: Sample? = null
+    @Volatile private var audioPeer: InetSocketAddress? = null
+
+    fun recentRttMs(now: Long): Int? = sample?.takeIf {
+        isAudioActive() && it.peer == audioPeer && now - it.at in 0L..9000L
+    }?.rtt
 
     private var recvThread: Thread? = null
     private var punchThread: Thread? = null
@@ -154,12 +167,25 @@ class P2pHolePuncher(
                 try {
                     if (reportedActive.get() && !isAudioActive()) {
                         if (reportedActive.compareAndSet(true, false)) {
+                            sample = null
+                            pendingProbe.set(0)
+                            audioPeer = null
                             onP2pStateChanged(false)
                         }
                     }
                     pkt.length = buf.size
                     sock.receive(pkt)
                     val len = pkt.length
+                    if (len == 24 && startsWith(buf, RTT_PONG) && matchesToken(buf)) {
+                        val peer = InetSocketAddress(pkt.address, pkt.port)
+                        val sent = ByteBuffer.wrap(buf).getLong(16)
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (peer == audioPeer && sent > 0 && now - sent in 0L..2999L &&
+                            pendingProbe.compareAndSet(sent, 0L)) {
+                            sample = Sample(peer, now, (now - sent).toInt())
+                        }
+                        continue
+                    }
                     if (len == CTRL_LEN && startsWith(buf, PING_MAGIC) && matchesToken(buf)) {
                         val peer = InetSocketAddress(pkt.address, pkt.port)
                         verifiedPeer = peer
@@ -177,6 +203,7 @@ class P2pHolePuncher(
                     if (len >= 20 && buf[0].toInt() == 1 && onAudioFrame(buf, len)) {
                         verifiedPeer = InetSocketAddress(pkt.address, pkt.port)
                         p2pVerified.set(true)
+                        audioPeer = verifiedPeer
                         lastAudioAtMs.set(android.os.SystemClock.elapsedRealtime())
                         if (reportedActive.compareAndSet(false, true)) {
                             onP2pStateChanged(true)
@@ -216,6 +243,13 @@ class P2pHolePuncher(
                 val peer = verifiedPeer
                 if (peer != null) {
                     runCatching { sock.send(DatagramPacket(ping, ping.size, peer)) }
+                }
+                val target = audioPeer
+                if (target != null && isAudioActive()) {
+                    val sent = android.os.SystemClock.elapsedRealtime()
+                    val probe = ByteBuffer.allocate(24).put(RTT_PING).put(token).putLong(sent).array()
+                    pendingProbe.set(sent)
+                    runCatching { sock.send(DatagramPacket(probe, probe.size, target)) }
                 }
                 try {
                     Thread.sleep(3000)

@@ -200,7 +200,8 @@ async fn handle_relay_text(
                 spec: new_spec,
             })
         }
-        ControlMessage::Heartbeat { client_time_ms, .. } => {
+        ControlMessage::Heartbeat { client_time_ms, lost_packets, jitter_ms, .. } => {
+            state.feedback.report(lost_packets, jitter_ms, state.spec.read().await.frame_duration_ms);
             let host_time_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)

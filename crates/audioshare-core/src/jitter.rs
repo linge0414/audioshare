@@ -37,6 +37,7 @@ pub struct AdaptiveJitterBuffer {
     max_frames: usize,
     base_target_frames: usize,
     target_frames: usize,
+    stable_ms: u32,
     ordered_stream: bool,
 
     primed: bool,
@@ -87,6 +88,7 @@ impl AdaptiveJitterBuffer {
             max_frames,
             base_target_frames: base_target,
             target_frames: base_target,
+            stable_ms: 0,
             ordered_stream,
             primed: false,
             next_seq: None,
@@ -110,7 +112,9 @@ impl AdaptiveJitterBuffer {
         let limits = Self::new_with_mode(self.frame_duration_ms, target_ms, ordered);
         self.ordered_stream = ordered;
         self.base_target_frames = limits.base_target_frames;
-        self.target_frames = limits.target_frames;
+        // A live switch must not discard already queued frames on the next push.
+        self.target_frames = limits.target_frames.max(self.queue.len());
+        self.stable_ms = 0;
         self.min_frames = limits.min_frames;
         self.max_frames = limits.max_frames;
         self.last_arrival = None;
@@ -126,7 +130,10 @@ impl AdaptiveJitterBuffer {
     pub fn push_at(&mut self, seq: u32, payload: Vec<u8>, now: Instant) {
         self.packets_received += 1;
 
-        if self.next_seq.is_some_and(|expected| seq_diff(seq, expected) < 0) {
+        if self
+            .next_seq
+            .is_some_and(|expected| seq_diff(seq, expected) < 0)
+        {
             self.late_dropped += 1;
             return;
         }
@@ -144,6 +151,7 @@ impl AdaptiveJitterBuffer {
             if !self.primed && self.queue.is_empty() && arrival_diff_ms > 500.0 {
                 self.jitter_ms = 0.0;
                 self.target_frames = self.base_target_frames;
+                self.stable_ms = 0;
             } else {
                 self.jitter_ms += (d - self.jitter_ms) / 16.0;
             }
@@ -213,6 +221,7 @@ impl AdaptiveJitterBuffer {
         // Do NOT advance `next_seq` while empty — otherwise arriving packets get falsely
         // dropped as `late_dropped`! Wait and re-prime cleanly on TCP, or wait briefly on UDP.
         if self.queue.is_empty() {
+            self.stable_ms = 0;
             self.consecutive_losses += 1;
             if self.ordered_stream {
                 // Re-prime immediately so next TCP burst refills the cushion before resuming.
@@ -224,6 +233,7 @@ impl AdaptiveJitterBuffer {
                 return PopOutcome::Wait;
             }
             if self.consecutive_losses > 3 {
+                self.target_frames = (self.target_frames + 1).min(self.max_frames);
                 self.primed = false;
                 self.consecutive_losses = 0;
                 return PopOutcome::Wait;
@@ -288,9 +298,17 @@ impl AdaptiveJitterBuffer {
             .max(self.jitter_ms * 2.5 + f64::from(self.frame_duration_ms));
         let desired_frames = (desired_ms / f64::from(self.frame_duration_ms)).ceil() as usize;
         let target = desired_frames.clamp(self.min_frames, self.max_frames);
-        // Preserve the extra ordered-stream cushion until playback resumes.
-        if !self.ordered_stream || self.primed || target > self.target_frames {
+        // Respond quickly to bursts, then release one frame at a time. Require
+        // both stable arrivals and enough headroom to avoid a drop on shrink.
+        if target >= self.target_frames {
             self.target_frames = target;
+            self.stable_ms = 0;
+        } else if self.primed {
+            self.stable_ms = self.stable_ms.saturating_add(u32::from(self.frame_duration_ms));
+            if self.stable_ms >= 1500 && self.queue.len() <= self.target_frames {
+                self.target_frames -= 1;
+                self.stable_ms = 0;
+            }
         }
     }
 
@@ -419,5 +437,38 @@ mod tests {
         jb.push(9, vec![9]); // late
         assert_eq!(jb.metrics().jitter_ms, before);
         assert_eq!(jb.metrics().late_dropped, 1);
+    }
+
+    #[test]
+    fn burst_cushion_decays_only_after_stable_playout() {
+        let mut jb = AdaptiveJitterBuffer::new(20, 60);
+        jb.primed = true;
+        jb.jitter_ms = 70.0;
+        jb.recompute_target();
+        assert_eq!(jb.target_frames(), 9);
+        jb.jitter_ms = 1.0;
+        for _ in 0..74 {
+            jb.recompute_target();
+        }
+        assert_eq!(jb.target_frames(), 9);
+        jb.recompute_target();
+        assert_eq!(jb.target_frames(), 8);
+        for _ in 0..500 {
+            jb.recompute_target();
+        }
+        assert_eq!(jb.target_frames(), 3);
+    }
+
+    #[test]
+    fn switching_to_direct_keeps_the_relay_backlog() {
+        let mut jb = AdaptiveJitterBuffer::new_with_mode(20, 600, true);
+        for i in 0..30 {
+            jb.push(i, vec![i as u8]);
+        }
+        assert_eq!(jb.pop(), PopOutcome::Packet(vec![0]));
+        jb.change_route(160, false);
+        jb.push(30, vec![30]);
+        assert_eq!(jb.pop(), PopOutcome::Packet(vec![1]));
+        assert_eq!(jb.metrics().overflow_dropped, 0);
     }
 }

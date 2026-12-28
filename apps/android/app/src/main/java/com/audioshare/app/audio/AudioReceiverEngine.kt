@@ -8,6 +8,7 @@ import android.media.AudioManager
 import android.media.AudioTrack
 import android.os.Build
 import android.os.Process
+import android.os.SystemClock
 import com.audioshare.app.core.NativeCore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +19,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
@@ -105,6 +107,11 @@ data class ConnectionConfig(
     val allowMixWithOtherApps: Boolean = false,
 )
 
+data class LinkSample(
+    val timeMs: Long, val received: Long, val lost: Long, val underruns: Int,
+    val buffer: Int, val target: Int, val jitter: Float,
+)
+
 data class StreamStats(
     val running: Boolean = false,
     val connected: Boolean = false,
@@ -129,6 +136,13 @@ data class StreamStats(
     val targetMs: Int = 0,
     val jitterMs: Float = 0f,
     val rttMs: Int? = null,
+    val relayRttMs: Int? = null,
+    val p2pRttMs: Int? = null,
+    val p2p: Boolean = false,
+    val startedAt: Long = 0,
+    val samples: List<LinkSample> = emptyList(),
+    val trackMs: Int = 0,
+    val frameMs: Int = 0,
     val driftPpm: Int = 0,
     val volume: Float = 1.0f,
     val muted: Boolean = false,
@@ -154,6 +168,7 @@ class AudioReceiverEngine(private val context: Context) {
     private var statsJob: Job? = null
     @Volatile private var playoutThread: Thread? = null
     private val audioLock = Any()
+    private var trackFramesWritten = 0L
     @Volatile private var audioTrack: AudioTrack? = null
     @Volatile private var audioAttrs: AudioAttributes? = null
     private var focusRequest: AudioFocusRequest? = null
@@ -205,6 +220,7 @@ class AudioReceiverEngine(private val context: Context) {
                     audioTrack?.let {
                         runCatching { it.pause() }
                         runCatching { it.flush() }
+                        trackFramesWritten = 0L
                     }
                 }
             }
@@ -256,6 +272,10 @@ class AudioReceiverEngine(private val context: Context) {
             preset = config.preset,
             encrypted = false,
             keyFingerprint = "",
+            samples = emptyList(), startedAt = 0L, p2p = false,
+            decryptErrors = 0, decodeErrors = 0,
+            relayRttMs = null, rttMs = null, p2pRttMs = null,
+            bufferedMs = 0, targetMs = 0, trackMs = 0, driftPpm = 0, jitterMs = 0f,
             packetsReceived = 0,
             packetsLost = 0,
             plcFrames = 0,
@@ -272,11 +292,11 @@ class AudioReceiverEngine(private val context: Context) {
 
         statsJob = scope.launch {
             var lastBytes = 0L
-            var lastAt = System.currentTimeMillis()
+            var lastAt = SystemClock.elapsedRealtime()
             while (isActive && isGenActive(myGen)) {
                 delay(1000)
                 if (!isGenActive(myGen)) break
-                val now = System.currentTimeMillis()
+                val now = SystemClock.elapsedRealtime()
                 val elapsedMs = (now - lastAt).coerceAtLeast(1L)
                 lastAt = now
                 val totalBytes = bytesCounter.get()
@@ -290,22 +310,36 @@ class AudioReceiverEngine(private val context: Context) {
                         if (json.isNotBlank() && isGenActive(myGen)) {
                             val m = JSONObject(json)
                             if (m.has("packets_received")) {
-                                _stats.value = _stats.value.copy(
-                                    packetsReceived = m.optLong("packets_received", 0L),
-                                    packetsLost = m.optLong("packets_lost", 0L),
-                                    plcFrames = m.optLong("plc_frames", 0L),
-                                    lateDropped = m.optLong("late_dropped", 0L),
-                                    overflowDropped = m.optLong("overflow_dropped", 0L),
-                                    playbackUnderruns = synchronized(audioLock) { audioTrack?.underrunCount ?: 0 },
-                                    decryptErrors = m.optLong("decrypt_errors", 0L),
-                                    decodeErrors = m.optLong("decode_errors", 0L),
-                                    bufferedMs = m.optInt("buffered_ms", 0),
-                                    targetMs = m.optInt("target_ms", 0),
-                                    jitterMs = m.optDouble("jitter_ms", 0.0).toFloat(),
-                                    driftPpm = m.optInt("drift_ppm", 0),
-                                    encrypted = m.optBoolean("encrypted", _stats.value.encrypted),
-                                    bitrateKbps = kbps,
-                                )
+                                val (underruns, queuedMs) = synchronized(audioLock) {
+                                    audioTrack?.let { track ->
+                                        val pending = (trackFramesWritten - track.playbackHeadPosition.toLong()) and 0xffffffffL
+                                        val queued = pending.coerceAtMost(track.bufferSizeInFrames.toLong())
+                                        track.underrunCount to (queued * 1000 / track.sampleRate).toInt()
+                                    } ?: (0 to 0)
+                                }
+                                val point = LinkSample(now, m.optLong("packets_received"), m.optLong("packets_lost"),
+                                    underruns, m.optInt("buffered_ms"), m.optInt("target_ms"), m.optDouble("jitter_ms", 0.0).toFloat())
+                                _stats.update { current ->
+                                    if (!current.connected || nativeHandle.get() != h || !isGenActive(myGen)) {
+                                        return@update current
+                                    }
+                                    val window = current.samples.dropWhile { now - it.timeMs > 60_000L } + point
+                                    current.copy(
+                                        samples = window, trackMs = queuedMs,
+                                        p2pRttMs = if (current.p2p) activeP2pPuncher?.recentRttMs(now) else null,
+                                        packetsReceived = point.received, packetsLost = point.lost,
+                                        plcFrames = m.optLong("plc_frames"),
+                                        lateDropped = m.optLong("late_dropped"),
+                                        overflowDropped = m.optLong("overflow_dropped"),
+                                        playbackUnderruns = underruns,
+                                        decryptErrors = m.optLong("decrypt_errors"),
+                                        decodeErrors = m.optLong("decode_errors"),
+                                        bufferedMs = point.buffer, targetMs = point.target, jitterMs = point.jitter,
+                                        driftPpm = m.optInt("drift_ppm"),
+                                        encrypted = m.optBoolean("encrypted", current.encrypted),
+                                        bitrateKbps = kbps,
+                                    )
+                                }
                             }
                         }
                     }
@@ -489,7 +523,7 @@ class AudioReceiverEngine(private val context: Context) {
     }
 
     private fun updateSpectrumFromPcm16(pcm: ByteArray) {
-        val now = android.os.SystemClock.elapsedRealtime()
+        val now = SystemClock.elapsedRealtime()
         if (now - lastSpectrumUpdateMs < 55L) return
         lastSpectrumUpdateMs = now
         val numSamples = pcm.size / 2
@@ -580,7 +614,7 @@ class AudioReceiverEngine(private val context: Context) {
                                 channelLabel = "USB 隧道 (ADB)",
                                 preset = config.preset,
                                 tuning = config.tuning,
-                                onConnected = { lastConnectedAt = android.os.SystemClock.elapsedRealtime(); becameConnected.set(true) },
+                                onConnected = { lastConnectedAt = SystemClock.elapsedRealtime(); becameConnected.set(true) },
                             )
                         }
                         TransportMode.WIFI_UDP -> {
@@ -598,7 +632,7 @@ class AudioReceiverEngine(private val context: Context) {
                                 channelLabel = "Wi-Fi 局域网 (UDP)",
                                 preset = config.preset,
                                 tuning = config.tuning,
-                                onConnected = { lastConnectedAt = android.os.SystemClock.elapsedRealtime(); becameConnected.set(true) },
+                                onConnected = { lastConnectedAt = SystemClock.elapsedRealtime(); becameConnected.set(true) },
                             )
                         }
                         TransportMode.RELAY_WSS -> {
@@ -610,7 +644,7 @@ class AudioReceiverEngine(private val context: Context) {
                                 handle = handle,
                                 myGen = myGen,
                                 config = config,
-                                onConnected = { lastConnectedAt = android.os.SystemClock.elapsedRealtime(); becameConnected.set(true) },
+                                onConnected = { lastConnectedAt = SystemClock.elapsedRealtime(); becameConnected.set(true) },
                             )
                         }
                         TransportMode.AUTO -> Unit
@@ -637,7 +671,7 @@ class AudioReceiverEngine(private val context: Context) {
 
                 // Only restart from top priority if a session actually connected and later dropped.
                 if (hadSuccessfulSession) {
-                    if (android.os.SystemClock.elapsedRealtime() - lastConnectedAt >= 5000) {
+                    if (SystemClock.elapsedRealtime() - lastConnectedAt >= 5000) {
                         backoffMs = 250L
                     }
                     break
@@ -774,6 +808,8 @@ class AudioReceiverEngine(private val context: Context) {
             _stats.value = _stats.value.copy(
                 connected = true,
                 activeChannel = channelLabel,
+                startedAt = SystemClock.elapsedRealtime(), samples = emptyList(), frameMs = frameMs,
+                rttMs = null, relayRttMs = null, p2pRttMs = null, p2p = false,
                 hostName = hostName,
                 encrypted = wrappedRoomKey.isNotEmpty(),
                 keyFingerprint = fingerprint,
@@ -924,13 +960,13 @@ class AudioReceiverEngine(private val context: Context) {
             activeSpecJson = cfgAck.getJSONObject("spec")
         }
 
-        // Preserve the same playout cushion across WSS and P2P. Switching paths
-        // must not shrink a live queue or change the loss policy mid-stream.
-        val localJitterMs = maxOf(
-            240,
+        // Preserve requested scene buffers. UDP can drain the relay cushion gradually.
+        val directJitterMs = maxOf(
+            160,
             config.tuning.targetJitterMs,
             activeSpecJson.optInt("target_jitter_ms", 0),
         ).coerceAtMost(3000)
+        val localJitterMs = maxOf(240, directJitterMs)
         activeSpecJson.put("target_jitter_ms", localJitterMs)
 
         val fingerprint = configureRustReceiver(
@@ -952,6 +988,8 @@ class AudioReceiverEngine(private val context: Context) {
         _stats.value = _stats.value.copy(
             connected = true,
             activeChannel = "公网中继 (WSS)",
+            startedAt = SystemClock.elapsedRealtime(), samples = emptyList(), frameMs = activeSpecJson.optInt("frame_duration_ms", config.tuning.frameMs),
+            rttMs = null, relayRttMs = null, p2pRttMs = null, p2p = false,
             hostName = hostName,
             encrypted = wrappedRoomKey.isNotEmpty(),
             keyFingerprint = fingerprint,
@@ -968,17 +1006,19 @@ class AudioReceiverEngine(private val context: Context) {
             },
             onP2pStateChanged = { active ->
                 if (!isGenActive(myGen) || nativeHandle.get() != handle) return@P2pHolePuncher
-                // Keep the live playout cushion intact while switching gap policy:
-                // unordered P2P UDP enables Opus PLC/FEC; reliable WSS stays ordered.
-                runCatching { NativeCore.changeRoute(handle, localJitterMs, !active) }
-                _stats.value = _stats.value.copy(
-                    activeChannel = if (active) "P2P 直连 (UDP)" else "公网中继 (WSS)",
-                    statusText = if (active) {
-                        "已连接到 $hostName (P2P 打洞直连 · ${config.preset.label})"
-                    } else {
-                        "已连接到 $hostName (公网中继回落 · ${config.preset.label})"
-                    }
-                )
+                // Keep queued audio while switching the target and loss policy.
+                runCatching { NativeCore.changeRoute(handle, if (active) directJitterMs else localJitterMs, !active) }
+                _stats.update { current ->
+                    current.copy(
+                        p2p = active, p2pRttMs = null,
+                        activeChannel = if (active) "P2P 直连 (UDP)" else "公网中继 (WSS)",
+                        statusText = if (active) {
+                            "已连接到 $hostName (P2P 打洞直连 · ${config.preset.label})"
+                        } else {
+                            "已连接到 $hostName (公网中继回落 · ${config.preset.label})"
+                        }
+                    )
+                }
                 onConnectionStateChanged?.invoke()
             }
         )
@@ -995,19 +1035,23 @@ class AudioReceiverEngine(private val context: Context) {
         }
 
         // Monitor relay lifecycle events, P2P answer, and periodic RTT heartbeat.
-        var lastRelayHbSent = 0L
+        var lastRelayHbSent = -4000L
+        var lastRelayAck = 0L
         try {
             while (isGenActive(myGen) && closedLatch.count > 0L) {
-                val nowMs = System.currentTimeMillis()
+                val nowMs = SystemClock.elapsedRealtime()
                 if (nowMs - lastRelayHbSent >= 4000L) {
                     lastRelayHbSent = nowMs
+                    if (nowMs - lastRelayAck > 10_000 && _stats.value.relayRttMs != null) {
+                        _stats.update { it.copy(relayRttMs = null) }
+                    }
                     val curStats = _stats.value
                     sendRelayEnvelope(JSONObject().apply {
                         put("type", "heartbeat")
                         put("client_time_ms", nowMs)
                         put("lost_packets", curStats.packetsLost)
                         put("jitter_ms", curStats.jitterMs.toInt().coerceAtLeast(0))
-                        if (curStats.rttMs != null) put("rtt_ms", curStats.rttMs)
+                        (if (curStats.p2p) curStats.p2pRttMs else curStats.relayRttMs)?.let { put("rtt_ms", it) }
                     })
                 }
                 val line = textQueue.poll(1000, TimeUnit.MILLISECONDS) ?: continue
@@ -1020,9 +1064,10 @@ class AudioReceiverEngine(private val context: Context) {
                     "p2p_answer" -> puncher.handleAnswer(payload)
                     "heartbeat_ack" -> {
                         val sentAt = payload.optLong("client_time_ms", 0L)
-                        if (sentAt > 0L) {
-                            val rtt = (System.currentTimeMillis() - sentAt).coerceIn(0L, 60_000L).toInt()
-                            _stats.value = _stats.value.copy(rttMs = rtt)
+                        if (sentAt == lastRelayHbSent && isGenActive(myGen)) {
+                            lastRelayAck = SystemClock.elapsedRealtime()
+                            val rtt = (lastRelayAck - sentAt).coerceIn(0L, 60_000L).toInt()
+                            _stats.update { it.copy(relayRttMs = rtt) }
                         }
                     }
                 }
@@ -1166,6 +1211,7 @@ class AudioReceiverEngine(private val context: Context) {
                             } else {
                                 runCatching {
                                     track.write(pcm, offset, pcm.size - offset, AudioTrack.WRITE_NON_BLOCKING)
+                                        .also { if (it > 0) trackFramesWritten += it / 4 }
                                 }.getOrDefault(-1)
                             }
                         }
@@ -1207,11 +1253,11 @@ class AudioReceiverEngine(private val context: Context) {
         myGen: Long,
     ) {
         udpSocket.soTimeout = 1000
-        val lastAck = AtomicLong(android.os.SystemClock.elapsedRealtime())
+        val lastAck = AtomicLong(SystemClock.elapsedRealtime())
         val heartbeat = Thread({
             try {
                 while (isGenActive(myGen) && !controlSocket.isClosed) {
-                    val start = android.os.SystemClock.elapsedRealtime()
+                    val start = SystemClock.elapsedRealtime()
                     val sent = System.currentTimeMillis()
                     val curStats = _stats.value
                     val request = JSONObject().apply {
@@ -1224,7 +1270,7 @@ class AudioReceiverEngine(private val context: Context) {
                     controlWriter.write(request.toString() + "\n")
                     controlWriter.flush()
                     while (isGenActive(myGen)) {
-                        val remaining = start + 3000 - android.os.SystemClock.elapsedRealtime()
+                        val remaining = start + 3000 - SystemClock.elapsedRealtime()
                         if (remaining <= 0) break
                         controlSocket.soTimeout = remaining.toInt()
                         val line = try {
@@ -1236,13 +1282,13 @@ class AudioReceiverEngine(private val context: Context) {
                         if (ack.optString("type") == "heartbeat_ack" &&
                             ack.optLong("client_time_ms") == sent
                         ) {
-                            val rtt = (android.os.SystemClock.elapsedRealtime() - start).coerceIn(0L, 60_000L).toInt()
-                            _stats.value = _stats.value.copy(rttMs = rtt)
-                            lastAck.set(android.os.SystemClock.elapsedRealtime())
+                            val rtt = (SystemClock.elapsedRealtime() - start).coerceIn(0L, 60_000L).toInt()
+                            _stats.update { it.copy(rttMs = rtt) }
+                            lastAck.set(SystemClock.elapsedRealtime())
                             break
                         }
                     }
-                    Thread.sleep((start + 3000 - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0))
+                    Thread.sleep((start + 3000 - SystemClock.elapsedRealtime()).coerceAtLeast(0))
                 }
             } catch (_: Exception) {
                 // Closing UDP wakes the receiver and returns control to the reconnect loop.
@@ -1255,7 +1301,7 @@ class AudioReceiverEngine(private val context: Context) {
         val packet = DatagramPacket(buf, buf.size)
         try {
             while (isGenActive(myGen)) {
-                if (android.os.SystemClock.elapsedRealtime() - lastAck.get() >= 9000) {
+                if (SystemClock.elapsedRealtime() - lastAck.get() >= 9000) {
                     throw java.net.SocketTimeoutException("PC 心跳超时")
                 }
                 try {
@@ -1342,6 +1388,7 @@ class AudioReceiverEngine(private val context: Context) {
             if (!shouldStartPaused) {
                 track.play()
             }
+            trackFramesWritten = 0L
             audioTrack = track
         }
     }
